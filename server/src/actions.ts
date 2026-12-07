@@ -6,13 +6,14 @@
 // No field on an item is mandatory: partial records save and progress.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, isNotNull } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 
 const stageEnum = z.enum(["prospects", "potential", "bought", "sold"]);
 const confidenceEnum = z.enum(["high", "medium", "low", "uncertain"]);
 const listedStateEnum = z.enum(["unlisted", "draft", "live", "ended"]);
+const draftStateEnum = z.enum(["not_sent", "queued", "draft_uploaded"]);
 
 const itemOut = z.object({
   id: z.number(),
@@ -48,6 +49,8 @@ const itemOut = z.object({
   soldOn: z.string().nullable(),
   stage: stageEnum,
   listedState: listedStateEnum,
+  draftState: draftStateEnum,
+  draftRequestedAt: z.string().nullable(),
   confidence: confidenceEnum.nullable(),
   seriesUncertain: z.boolean(),
   idApproved: z.boolean(),
@@ -64,11 +67,156 @@ const itemOut = z.object({
   recheckReason: z.string().nullable(),
   referenceImageUrl: z.string().nullable(),
   referenceUrl: z.string().nullable(),
+  ebayCopyManual: z.boolean(),
+  vintedCopyManual: z.boolean(),
   dropped: z.boolean(),
   photoUrls: z.array(z.string()),
 });
 
 type ItemRow = typeof schema.items.$inferSelect;
+
+// ---------------------------------------------------------------------------
+// Automatic draft-upload queue. Josh does not send items for upload himself:
+// the moment a Bought item's gate is complete — identification approved,
+// price approved, at least one photo uploaded, and Condition and Packaging
+// filled in (both his to set) — it queues itself for Muse's draft upload.
+// If any gate item is later removed or unapproved before Muse uploads the
+// drafts, the item unqueues itself again. Items already draft_uploaded are
+// never touched.
+// ---------------------------------------------------------------------------
+
+async function syncDraftQueue(ctx: Ctx, itemId: number): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.items)
+    .where(eq(schema.items.id, itemId))
+    .limit(1);
+  const row = rows[0];
+  if (!row || row.draftState === "draft_uploaded") return;
+  let complete =
+    row.stage === "bought" &&
+    row.idApproved &&
+    row.priceApproved &&
+    Boolean(row.condition?.trim()) &&
+    Boolean(row.packaging?.trim());
+  if (complete) {
+    const itemPhotos = await db
+      .select({ id: schema.photos.id })
+      .from(schema.photos)
+      .where(eq(schema.photos.itemId, itemId))
+      .limit(1);
+    complete = itemPhotos.length > 0;
+  }
+  if (complete && row.draftState !== "queued") {
+    await db
+      .update(schema.items)
+      .set({ draftState: "queued", draftRequestedAt: new Date() })
+      .where(eq(schema.items.id, itemId));
+  } else if (!complete && row.draftState === "queued") {
+    await db
+      .update(schema.items)
+      .set({ draftState: "not_sent", draftRequestedAt: null })
+      .where(eq(schema.items.id, itemId));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Generated listing copy. Titles and descriptions are built from the item's
+// Taxes fields (the same pattern as Josh's spreadsheet template) whenever he
+// hasn't edited that platform's copy himself.
+// ---------------------------------------------------------------------------
+
+type CopyFields = Pick<
+  ItemRow,
+  | "item"
+  | "manufacturer"
+  | "brand"
+  | "character"
+  | "series"
+  | "year"
+  | "accessories"
+  | "packaging"
+  | "condition"
+  | "conditionNotes"
+  | "additionalComments"
+>;
+
+function generatedTitle(row: CopyFields): string {
+  const parts: string[] = [];
+  const push = (v: string | number | null | undefined) => {
+    if (v == null) return;
+    const t = String(v).trim();
+    if (t === "") return;
+    if (parts.some((p) => p.toLowerCase() === t.toLowerCase())) return;
+    parts.push(t);
+  };
+  push(row.manufacturer);
+  push(row.brand);
+  // If the item name already starts with the character name (e.g. item
+  // "Reflector (1 of 3)", character "Reflector"), use the item name alone
+  // rather than repeating the character.
+  const namePart =
+    row.character &&
+    row.item &&
+    row.item !== row.character &&
+    row.item.toLowerCase().startsWith(row.character.toLowerCase())
+      ? row.item
+      : (row.character ?? row.item);
+  push(namePart);
+  if (namePart !== row.item) push(row.item);
+  push(row.series);
+  push(row.year);
+  push(row.packaging);
+  const title = parts.join(" ").replace(/\s+/g, " ").trim();
+  return title.slice(0, 140).trim();
+}
+
+function generatedDescription(row: CopyFields): string {
+  const lines: string[] = [];
+  const title = generatedTitle(row);
+  if (title) lines.push(title, "");
+  const add = (label: string, v: string | number | null | undefined) => {
+    if (v == null) return;
+    const t = String(v).trim();
+    if (t !== "") lines.push(`${label}: ${t}`);
+  };
+  add("Manufacturer", row.manufacturer);
+  add("Brand", row.brand);
+  add("Character", row.character);
+  add("Series", row.series);
+  add("Year", row.year);
+  add("Accessories", row.accessories);
+  add("Packaging", row.packaging);
+  add("Condition", row.condition);
+  if (row.conditionNotes && row.conditionNotes.trim() !== "") {
+    lines.push("", "Condition notes:", row.conditionNotes.trim());
+  }
+  if (row.additionalComments && row.additionalComments.trim() !== "") {
+    lines.push("", row.additionalComments.trim());
+  }
+  lines.push(
+    "",
+    "Shipping & packaging: packaged carefully and posted promptly — please check the photos for the exact item and its condition.",
+  );
+  return lines.join("\n").trim();
+}
+
+function generatedCopy(row: CopyFields): {
+  ebayTitle: string | null;
+  ebayDescription: string | null;
+  vintedTitle: string | null;
+  vintedDescription: string | null;
+} {
+  const title = generatedTitle(row);
+  const desc = generatedDescription(row);
+  return {
+    ebayTitle: title === "" ? null : title,
+    ebayDescription: desc === "" ? null : desc,
+    vintedTitle: title === "" ? null : title.slice(0, 100).trim(),
+    vintedDescription: desc === "" ? null : desc,
+  };
+}
 
 function daysSinceListed(row: ItemRow): number | null {
   if (!row.listedDate) return null;
@@ -130,6 +278,10 @@ async function toItemOut(
     soldOn: row.soldOn,
     stage: row.stage,
     listedState: row.listedState,
+    draftState: row.draftState,
+    draftRequestedAt: row.draftRequestedAt
+      ? row.draftRequestedAt.toISOString()
+      : null,
     confidence: row.confidence,
     seriesUncertain: row.seriesUncertain,
     idApproved: row.idApproved,
@@ -146,6 +298,8 @@ async function toItemOut(
     recheckReason: row.recheckReason,
     referenceImageUrl: row.referenceImageUrl,
     referenceUrl,
+    ebayCopyManual: row.ebayCopyManual,
+    vintedCopyManual: row.vintedCopyManual,
     dropped: row.dropped,
     photoUrls: photoUrlsByItem.get(row.id) ?? [],
     daysSinceListing: daysSinceListed(row),
@@ -372,6 +526,18 @@ export const Actions = {
       if (existing.length > 0) {
         return { seeded: false, itemCount: 0 };
       }
+      // Guard against the delete-and-reseed loop: deleting a bundle unlinks
+      // its items rather than deleting them, so baseline items (recognisable
+      // by their recorded original identification) can still be present with
+      // no bundle. Never seed a second copy over them.
+      const baselineItems = await db
+        .select({ id: schema.items.id })
+        .from(schema.items)
+        .where(isNotNull(schema.items.originalIdentification))
+        .limit(1);
+      if (baselineItems.length > 0) {
+        return { seeded: false, itemCount: 0 };
+      }
       const inserted = await db
         .insert(schema.bundles)
         .values({
@@ -449,6 +615,25 @@ export const Actions = {
           });
         }
       }
+      for (const v of values) {
+        const copy = generatedCopy({
+          item: v.item ?? "",
+          manufacturer: v.manufacturer ?? null,
+          brand: v.brand ?? null,
+          character: v.character ?? null,
+          series: v.series ?? null,
+          year: v.year ?? null,
+          accessories: v.accessories ?? null,
+          packaging: v.packaging ?? null,
+          condition: v.condition ?? null,
+          conditionNotes: v.conditionNotes ?? null,
+          additionalComments: v.additionalComments ?? null,
+        });
+        v.ebayTitle = copy.ebayTitle;
+        v.ebayDescription = copy.ebayDescription;
+        v.vintedTitle = copy.vintedTitle;
+        v.vintedDescription = copy.vintedDescription;
+      }
       await db.insert(schema.items).values(values);
       ctx.invalidateQueries();
       return { seeded: true, itemCount: values.length };
@@ -523,15 +708,41 @@ export const Actions = {
   }),
 
   deleteBundle: defineAction({
-    description: "Deletes a bundle and unlinks (does not delete) its items.",
-    request: z.object({ id: z.number().int().positive() }),
+    description:
+      "Deletes a bundle. By default its items and photos are unlinked, not deleted; with deleteItems they are deleted too.",
+    request: z.object({
+      id: z.number().int().positive(),
+      deleteItems: z.boolean().default(false),
+    }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const db = ctx.db<typeof schema>();
-      await db
-        .update(schema.items)
-        .set({ bundleId: null })
-        .where(eq(schema.items.bundleId, args.id));
+      if (args.deleteItems) {
+        const itemRows = await db
+          .select({ id: schema.items.id })
+          .from(schema.items)
+          .where(eq(schema.items.bundleId, args.id));
+        for (const it of itemRows) {
+          const photoRows = await db
+            .select()
+            .from(schema.photos)
+            .where(eq(schema.photos.itemId, it.id));
+          for (const p of photoRows) {
+            await ctx.blobs.delete(p.blobKey);
+          }
+          await db
+            .delete(schema.photos)
+            .where(eq(schema.photos.itemId, it.id));
+        }
+        await db
+          .delete(schema.items)
+          .where(eq(schema.items.bundleId, args.id));
+      } else {
+        await db
+          .update(schema.items)
+          .set({ bundleId: null })
+          .where(eq(schema.items.bundleId, args.id));
+      }
       await db
         .update(schema.photos)
         .set({ bundleId: null })
@@ -602,6 +813,7 @@ export const Actions = {
         soldOn: z.string().max(120).nullable().optional(),
         stage: stageEnum.optional(),
         listedState: listedStateEnum.optional(),
+        draftState: draftStateEnum.optional(),
         confidence: confidenceEnum.nullable().optional(),
         seriesUncertain: z.boolean().optional(),
         idApproved: z.boolean().optional(),
@@ -613,6 +825,8 @@ export const Actions = {
         priceBasis: z.string().max(300).nullable().optional(),
         joshPrice: z.number().min(0).max(1000000).nullable().optional(),
         referenceImageUrl: z.string().max(2000).nullable().optional(),
+        ebayCopyManual: z.boolean().optional(),
+        vintedCopyManual: z.boolean().optional(),
         dropped: z.boolean().optional(),
         bundleId: z.number().int().positive().nullable().optional(),
       }),
@@ -628,12 +842,41 @@ export const Actions = {
       }
       // Moving an item to Sold keeps the sold flag in step.
       if (patch.stage === "sold") patch.sold = true;
+      // Cancelling a draft-upload request clears its timestamp.
+      if (patch.draftState === "not_sent") patch.draftRequestedAt = null;
       if (Object.keys(patch).length > 0) {
         await db
           .update(schema.items)
           .set(patch)
           .where(eq(schema.items.id, args.id));
       }
+      // Regenerate eBay/Vinted copy from the item's fields for any platform
+      // Josh hasn't taken manual control of.
+      const rows = await db
+        .select()
+        .from(schema.items)
+        .where(eq(schema.items.id, args.id))
+        .limit(1);
+      const row = rows[0];
+      if (row && (!row.ebayCopyManual || !row.vintedCopyManual)) {
+        const copy = generatedCopy(row);
+        const copyPatch: Partial<typeof schema.items.$inferInsert> = {};
+        if (!row.ebayCopyManual) {
+          copyPatch.ebayTitle = copy.ebayTitle;
+          copyPatch.ebayDescription = copy.ebayDescription;
+        }
+        if (!row.vintedCopyManual) {
+          copyPatch.vintedTitle = copy.vintedTitle;
+          copyPatch.vintedDescription = copy.vintedDescription;
+        }
+        await db
+          .update(schema.items)
+          .set(copyPatch)
+          .where(eq(schema.items.id, args.id));
+      }
+      // Any edit can complete or break the draft-upload gate (approvals,
+      // condition, packaging, stage) — keep the queue in step automatically.
+      await syncDraftQueue(ctx, args.id);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -661,7 +904,7 @@ export const Actions = {
 
   batchApprove: defineAction({
     description:
-      "Batch-approves identification and/or price for many items at once.",
+      "Batch-sets identification and/or price approval for many items at once — approve (true) or unapprove (false).",
     request: z.object({
       itemIds: z.array(z.number().int().positive()).min(1).max(500),
       approveId: z.boolean().default(true),
@@ -674,13 +917,15 @@ export const Actions = {
         db
           .update(schema.items)
           .set({
-            ...(args.approveId ? { idApproved: true } : {}),
-            ...(args.approvePrice ? { priceApproved: true } : {}),
+            idApproved: args.approveId,
+            priceApproved: args.approvePrice,
           })
           .where(eq(schema.items.id, id)),
       );
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
+      // Approving can complete the draft-upload gate; unapproving breaks it.
+      for (const id of args.itemIds) await syncDraftQueue(ctx, id);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -719,8 +964,151 @@ export const Actions = {
           priceApproved: false,
         })
         .where(eq(schema.items.id, args.id));
+      // A recheck unapproves both — a queued item comes back out of the queue.
+      await syncDraftQueue(ctx, args.id);
       ctx.invalidateQueries();
       return { ok: true, error: null };
+    },
+  }),
+
+  queueDraftUpload: defineAction({
+    description:
+      "Re-checks one Bought item against the draft-upload gate and queues it if the gate is complete. Queueing is normally automatic — items queue themselves the moment the identification and price are both approved, at least one photo is uploaded, and the condition and packaging are filled in — so this exists only as a manual re-check. Muse then fills in the Taxes spreadsheet row, pulls the generated descriptions back in and creates the eBay/Vinted drafts outside the app.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.items)
+        .where(eq(schema.items.id, args.id))
+        .limit(1);
+      const row = rows[0];
+      if (!row) return { ok: false, error: "Item not found." };
+      if (row.stage !== "bought") {
+        return {
+          ok: false,
+          error: "Only items in Bought can be sent for draft upload.",
+        };
+      }
+      if (row.draftState === "queued") {
+        return {
+          ok: false,
+          error: "This item is already queued for Muse draft upload.",
+        };
+      }
+      if (row.draftState === "draft_uploaded") {
+        return {
+          ok: false,
+          error: "Muse has already created the drafts for this item.",
+        };
+      }
+      if (!row.idApproved || !row.priceApproved) {
+        return {
+          ok: false,
+          error:
+            "Approve the identification and the price first — then this can go to Muse for draft upload.",
+        };
+      }
+      const missingYours: string[] = [];
+      if (!row.condition || row.condition.trim() === "") {
+        missingYours.push("the condition");
+      }
+      if (!row.packaging || row.packaging.trim() === "") {
+        missingYours.push("the packaging");
+      }
+      if (missingYours.length > 0) {
+        return {
+          ok: false,
+          error: `Fill in ${missingYours.join(" and ")} first — those are yours to set, and the drafts need them.`,
+        };
+      }
+      const itemPhotos = await db
+        .select({ id: schema.photos.id })
+        .from(schema.photos)
+        .where(eq(schema.photos.itemId, args.id))
+        .limit(1);
+      if (itemPhotos.length === 0) {
+        return {
+          ok: false,
+          error:
+            "Upload at least one photo of this item first — the drafts need your photos.",
+        };
+      }
+      await db
+        .update(schema.items)
+        .set({ draftState: "queued", draftRequestedAt: new Date() })
+        .where(eq(schema.items.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  markDraftUploaded: defineAction({
+    description:
+      "Records that Muse has created the eBay/Vinted drafts for a queued item (after filling the Taxes spreadsheet and pulling the generated descriptions back in). Moves the item's draft state to draft_uploaded and its listed state to draft.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.items)
+        .where(eq(schema.items.id, args.id))
+        .limit(1);
+      const row = rows[0];
+      if (row && row.listedState === "unlisted") {
+        await db
+          .update(schema.items)
+          .set({ draftState: "draft_uploaded", listedState: "draft" })
+          .where(eq(schema.items.id, args.id));
+      } else {
+        await db
+          .update(schema.items)
+          .set({ draftState: "draft_uploaded" })
+          .where(eq(schema.items.id, args.id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  backfillDraftState: defineAction({
+    description:
+      "One-off repair: items whose listed state is already 'draft' from the old manual flow (Josh prepared the drafts himself) are marked draft_uploaded in the new queue, so they don't show as never sent. Items never marked draft are untouched. Safe to run again.",
+    request: z.object({}),
+    response: z.object({ updated: z.number() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.items)
+        .where(eq(schema.items.listedState, "draft"));
+      let updated = 0;
+      for (const row of rows) {
+        if (row.draftState !== "not_sent") continue;
+        await db
+          .update(schema.items)
+          .set({ draftState: "draft_uploaded" })
+          .where(eq(schema.items.id, row.id));
+        updated += 1;
+      }
+      ctx.invalidateQueries();
+      return { updated };
+    },
+  }),
+
+  syncAllDraftQueues: defineAction({
+    description:
+      "Runs the automatic draft-upload queue check over every item: Bought items whose gate is complete (identification and price approved, at least one photo, condition and packaging filled in) are queued for Muse draft upload, and queued items whose gate is no longer complete are unqueued. Items already draft_uploaded are untouched. Safe to run again.",
+    request: z.object({}),
+    response: z.object({ checked: z.number() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select({ id: schema.items.id }).from(schema.items);
+      for (const row of rows) await syncDraftQueue(ctx, row.id);
+      ctx.invalidateQueries();
+      return { checked: rows.length };
     },
   }),
 
@@ -735,6 +1123,16 @@ export const Actions = {
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // A combined listing must stay within one bundle: check every item
+      // belongs to the same bundle (or all are ungrouped) before combining.
+      const itemRows = await db.select().from(schema.items);
+      const chosen = itemRows.filter((i) => args.itemIds.includes(i.id));
+      const bundleIds = new Set(chosen.map((i) => i.bundleId ?? 0));
+      if (chosen.length !== args.itemIds.length || bundleIds.size > 1) {
+        throw new Error(
+          "Combined listings have to stay within one bundle — select items from a single bundle.",
+        );
+      }
       const rows = await db
         .insert(schema.listings)
         .values({ title: args.title, listedPrice: args.listedPrice })
@@ -831,6 +1229,8 @@ export const Actions = {
         .returning({ id: schema.photos.id });
       const row = rows[0];
       if (!row) throw new Error("uploadPhoto: insert returned no rows");
+      // A first photo can complete the draft-upload gate.
+      if (args.itemId != null) await syncDraftQueue(ctx, args.itemId);
       ctx.invalidateQueries();
       return { id: row.id };
     },
@@ -845,10 +1245,21 @@ export const Actions = {
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const db = ctx.db<typeof schema>();
+      const existing = await db
+        .select()
+        .from(schema.photos)
+        .where(eq(schema.photos.id, args.photoId))
+        .limit(1);
+      const previousItemId = existing[0]?.itemId ?? null;
       await db
         .update(schema.photos)
         .set({ itemId: args.itemId })
         .where(eq(schema.photos.id, args.photoId));
+      // Moving a photo can complete one item's gate and break another's.
+      if (previousItemId != null) await syncDraftQueue(ctx, previousItemId);
+      if (args.itemId != null && args.itemId !== previousItemId) {
+        await syncDraftQueue(ctx, args.itemId);
+      }
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -868,6 +1279,8 @@ export const Actions = {
       const row = rows[0];
       if (row) await ctx.blobs.delete(row.blobKey);
       await db.delete(schema.photos).where(eq(schema.photos.id, args.id));
+      // Deleting an item's last photo breaks the draft-upload gate.
+      if (row?.itemId != null) await syncDraftQueue(ctx, row.itemId);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -893,6 +1306,132 @@ export const Actions = {
         .where(eq(schema.items.id, args.itemId));
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  clearBaselineComments: defineAction({
+    description:
+      "One-off repair: clears Muse's own baseline working notes out of Additional Comments on the seeded Transformers items (split-price and pair-pricing notes Muse wrote at seed time). Additional Comments is Josh's field for his own notes (e.g. 'missing an item'); only comments matching the exact seed-generated patterns are cleared — anything Josh typed is left untouched. Regenerates listing copy afterwards so the cleared text also leaves the generated descriptions. Safe to run again.",
+    request: z.object({}),
+    response: z.object({ cleared: z.number() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      // The exact shapes of comment the seed itself wrote. Anything else —
+      // including anything Josh has typed or edited — is preserved.
+      const isSeedComment = (c: string): boolean =>
+        c.includes("split evenly") ||
+        c.startsWith("Split from the combined Blaster + Eject baseline price") ||
+        c.startsWith("Josh priced the pair with");
+      const baseline = await db
+        .select()
+        .from(schema.items)
+        .where(isNotNull(schema.items.originalIdentification));
+      let cleared = 0;
+      for (const row of baseline) {
+        const comment = row.additionalComments;
+        if (!comment || !isSeedComment(comment.trim())) continue;
+        await db
+          .update(schema.items)
+          .set({ additionalComments: null })
+          .where(eq(schema.items.id, row.id));
+        cleared += 1;
+        // The generated descriptions embed Additional Comments, so refresh
+        // the copy for any platform Josh hasn't taken manual control of.
+        if (!row.ebayCopyManual || !row.vintedCopyManual) {
+          const copy = generatedCopy({ ...row, additionalComments: null });
+          const patch: Partial<typeof schema.items.$inferInsert> = {};
+          if (!row.ebayCopyManual) {
+            patch.ebayTitle = copy.ebayTitle;
+            patch.ebayDescription = copy.ebayDescription;
+          }
+          if (!row.vintedCopyManual) {
+            patch.vintedTitle = copy.vintedTitle;
+            patch.vintedDescription = copy.vintedDescription;
+          }
+          await db
+            .update(schema.items)
+            .set(patch)
+            .where(eq(schema.items.id, row.id));
+        }
+      }
+      ctx.invalidateQueries();
+      return { cleared };
+    },
+  }),
+
+  cleanupBaselineDuplicates: defineAction({
+    description:
+      "One-off repair: deletes unlinked duplicate baseline items left behind when the seed bundle was deleted and reseeded (the seed unlinks items instead of deleting them, so each reseed added another 33). Keeps only baseline items still linked to the seed bundle, and backfills generated eBay/Vinted copy on the items that remain. Safe to run again — it does nothing once cleaned.",
+    request: z.object({}),
+    response: z.object({
+      deletedDuplicates: z.number(),
+      keptBaseline: z.number(),
+      copyBackfilled: z.number(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const seedBundles = await db
+        .select({ id: schema.bundles.id })
+        .from(schema.bundles)
+        .where(eq(schema.bundles.seedKey, "baseline-transformers-2026-12-07"));
+      const seedBundleIds = new Set(seedBundles.map((b) => b.id));
+      const baseline = await db
+        .select()
+        .from(schema.items)
+        .where(isNotNull(schema.items.originalIdentification));
+      const duplicates = baseline.filter(
+        (i) => i.bundleId == null || !seedBundleIds.has(i.bundleId),
+      );
+      let deleted = 0;
+      for (const dup of duplicates) {
+        const photoRows = await db
+          .select()
+          .from(schema.photos)
+          .where(eq(schema.photos.itemId, dup.id));
+        for (const p of photoRows) {
+          await ctx.blobs.delete(p.blobKey);
+        }
+        await db
+          .delete(schema.photos)
+          .where(eq(schema.photos.itemId, dup.id));
+        await db.delete(schema.items).where(eq(schema.items.id, dup.id));
+        deleted += 1;
+      }
+      // Backfill generated listing copy on everything left that Josh hasn't
+      // taken manual control of and that has no copy yet.
+      const remaining = await db.select().from(schema.items);
+      let backfilled = 0;
+      for (const row of remaining) {
+        const needsEbay =
+          !row.ebayCopyManual &&
+          (row.ebayTitle == null || row.ebayDescription == null);
+        const needsVinted =
+          !row.vintedCopyManual &&
+          (row.vintedTitle == null || row.vintedDescription == null);
+        if (!needsEbay && !needsVinted) continue;
+        const copy = generatedCopy(row);
+        const patch: Partial<typeof schema.items.$inferInsert> = {};
+        if (needsEbay) {
+          patch.ebayTitle = row.ebayTitle ?? copy.ebayTitle;
+          patch.ebayDescription = row.ebayDescription ?? copy.ebayDescription;
+        }
+        if (needsVinted) {
+          patch.vintedTitle = row.vintedTitle ?? copy.vintedTitle;
+          patch.vintedDescription =
+            row.vintedDescription ?? copy.vintedDescription;
+        }
+        await db
+          .update(schema.items)
+          .set(patch)
+          .where(eq(schema.items.id, row.id));
+        backfilled += 1;
+      }
+      ctx.invalidateQueries();
+      return {
+        deletedDuplicates: deleted,
+        keptBaseline: baseline.length - deleted,
+        copyBackfilled: backfilled,
+      };
     },
   }),
 } satisfies ActionsModule;

@@ -39,6 +39,28 @@ function numOrNull(s: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+// An item's display name is Character + Series (e.g. "Wheeljack
+// Earthrise/Kingdom Deluxe"). Duplicate distinction survives: when the raw
+// item name is the character plus a suffix ("Reflector (1 of 3)",
+// "Beachcomber 2"), that suffix is kept between character and series.
+function displayName(item: Item): string {
+  const character = item.character?.trim() ?? "";
+  const raw = item.item.trim();
+  let base = character !== "" ? character : raw;
+  let suffix = "";
+  if (
+    character !== "" &&
+    raw !== "" &&
+    raw.toLowerCase().startsWith(character.toLowerCase())
+  ) {
+    suffix = raw.slice(character.length).trim();
+  } else if (character === "" && raw !== "") {
+    base = raw;
+  }
+  const series = item.series?.trim() ?? "";
+  return [base, suffix, series].filter((p) => p !== "").join(" ");
+}
+
 function Chip({
   children,
   tone,
@@ -121,14 +143,86 @@ function AreaField({
 }
 
 // ---------------------------------------------------------------------------
+// A photo of Josh's item with a Delete control. Deleting asks first
+// ("Delete this photo?" → Delete / Cancel) so a stray tap can't lose it.
+// ---------------------------------------------------------------------------
+
+function DeletablePhoto({
+  photo,
+  alt,
+  thumbClassName,
+}: {
+  photo: Photo;
+  alt: string;
+  thumbClassName?: string;
+}) {
+  const queryClient = useQueryClient();
+  const [confirming, setConfirming] = useState(false);
+  const del = useMutation({
+    mutationFn: async () => await api.deletePhoto({ id: photo.id }),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["flipping"] }),
+  });
+  return (
+    <div className="flex flex-col items-center gap-1">
+      <img
+        src={photo.url}
+        alt={alt}
+        className={
+          thumbClassName ??
+          "h-20 w-20 rounded-lg border border-[var(--border)] object-cover"
+        }
+      />
+      {confirming ? (
+        <div className="flex flex-col items-center gap-1">
+          <span className="text-[11px] font-medium text-[var(--bad)]">
+            Delete this photo?
+          </span>
+          <div className="flex gap-1">
+            <button
+              type="button"
+              className="rounded-md border border-[var(--bad)] px-2 py-1 text-xs font-semibold text-[var(--bad)]"
+              disabled={del.isPending}
+              onClick={() => del.mutate()}
+              aria-label="Confirm delete photo"
+            >
+              {del.isPending ? "Deleting…" : "Delete"}
+            </button>
+            <button
+              type="button"
+              className="rounded-md border border-[var(--border)] px-2 py-1 text-xs text-[var(--text)]"
+              onClick={() => setConfirming(false)}
+              aria-label="Cancel delete photo"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="rounded-md border border-[var(--border)] px-2 py-1 text-xs text-[var(--text)]"
+          onClick={() => setConfirming(true)}
+          aria-label="Delete photo"
+        >
+          Delete photo
+        </button>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Item editor — every Taxes Listings field plus the approval workflow.
 // ---------------------------------------------------------------------------
 
 function ItemEditor({
   item,
+  photos,
   onClose,
 }: {
   item: Item;
+  photos: Photo[];
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
@@ -174,6 +268,8 @@ function ItemEditor({
   });
   const [onEbay, setOnEbay] = useState(item.onEbay);
   const [onVinted, setOnVinted] = useState(item.onVinted);
+  const [ebayManual, setEbayManual] = useState(item.ebayCopyManual);
+  const [vintedManual, setVintedManual] = useState(item.vintedCopyManual);
   const [sold, setSold] = useState(item.sold);
   const [seriesUncertain, setSeriesUncertain] = useState(item.seriesUncertain);
   const [recheckReason, setRecheckReason] = useState("");
@@ -204,6 +300,8 @@ function ItemEditor({
           ebayDescription: f.ebayDescription || null,
           vintedTitle: f.vintedTitle || null,
           vintedDescription: f.vintedDescription || null,
+          ebayCopyManual: ebayManual,
+          vintedCopyManual: vintedManual,
           description: f.description || null,
           listedDate: f.listedDate || null,
           onEbay,
@@ -286,7 +384,7 @@ function ItemEditor({
       <div className="mx-auto max-w-2xl rounded-2xl bg-[var(--bg)] p-4 shadow-xl">
         <div className="mb-3 flex items-start justify-between gap-2">
           <h2 className="text-lg font-semibold text-[var(--text)]">
-            {item.item || "Item"}
+            {displayName(item) || "Item"}
           </h2>
           <button type="button" className={btnCls} onClick={onClose} aria-label="Close editor">
             Close
@@ -303,13 +401,19 @@ function ItemEditor({
           </p>
         )}
 
+        <p className="mb-3 text-sm text-[var(--dim)]">
+          Manufacturer, brand, year and accessories are filled in from
+          Muse's identification — check them and correct anything that's
+          wrong. Condition, condition notes and packaging are yours to set:
+          only you can see the actual item and how it's packed.
+        </p>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <TextField label="Item" value={f.item} onChange={set("item")} maxLength={300} />
           <TextField label="Character" value={f.character} onChange={set("character")} maxLength={200} />
-          <TextField label="Manufacturer" value={f.manufacturer} onChange={set("manufacturer")} maxLength={200} />
-          <TextField label="Brand" value={f.brand} onChange={set("brand")} maxLength={200} />
+          <TextField label="Manufacturer (Muse fills in — correct if wrong)" value={f.manufacturer} onChange={set("manufacturer")} maxLength={200} />
+          <TextField label="Brand (Muse fills in — correct if wrong)" value={f.brand} onChange={set("brand")} maxLength={200} />
           <TextField label="Series (exact, e.g. Elite 19 / Siege Deluxe)" value={f.series} onChange={set("series")} maxLength={300} />
-          <TextField label="Year" value={f.year} onChange={set("year")} />
+          <TextField label="Year (Muse fills in — correct if wrong)" value={f.year} onChange={set("year")} />
           <div>
             <label className={labelCls} htmlFor="f-confidence">Identification confidence</label>
             <select
@@ -334,14 +438,14 @@ function ItemEditor({
             />
             Series uncertain — don't guess it
           </label>
-          <TextField label="Accessories" value={f.accessories} onChange={set("accessories")} />
-          <TextField label="Packaging" value={f.packaging} onChange={set("packaging")} maxLength={500} />
-          <TextField label="Condition" value={f.condition} onChange={set("condition")} maxLength={200} />
+          <TextField label="Accessories (Muse fills in — correct if wrong)" value={f.accessories} onChange={set("accessories")} />
+          <TextField label="Packaging (yours to set)" value={f.packaging} onChange={set("packaging")} maxLength={500} />
+          <TextField label="Condition (yours to set)" value={f.condition} onChange={set("condition")} maxLength={200} />
         </div>
 
         <div className="mt-3 grid grid-cols-1 gap-3">
-          <AreaField label="Condition Notes (optional)" value={f.conditionNotes} onChange={set("conditionNotes")} />
-          <AreaField label="Additional Comments (optional)" value={f.additionalComments} onChange={set("additionalComments")} />
+          <AreaField label="Condition Notes (optional — yours to set)" value={f.conditionNotes} onChange={set("conditionNotes")} />
+          <AreaField label="Additional Comments (optional — your notes, e.g. missing an item)" value={f.additionalComments} onChange={set("additionalComments")} />
         </div>
 
         <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
@@ -376,12 +480,19 @@ function ItemEditor({
           <TextField label="Reference image URL" value={f.referenceImageUrl} onChange={set("referenceImageUrl")} />
           <div>
             <span className={labelCls}>Or upload a reference image</span>
+            <button
+              type="button"
+              className={btnCls}
+              onClick={() => refFileRef.current?.click()}
+            >
+              Upload reference image
+            </button>
             <input
               ref={refFileRef}
               type="file"
               accept="image/*"
               aria-label="Upload reference image"
-              className="w-full text-sm text-[var(--text)]"
+              className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 if (file) setRef.mutate(file);
@@ -394,24 +505,37 @@ function ItemEditor({
         <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
           Your photos of this item
         </h3>
-        {item.photoUrls.length > 0 && (
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          Tap “Upload a photo of this item” and pick a photo — it attaches
+          straight to this item, no assigning needed. (Photos of a whole
+          bundle go on the bundle instead: upload them there, then assign
+          each one to its item.)
+        </p>
+        {photos.length > 0 && (
           <div className="mt-2 flex flex-wrap gap-2">
-            {item.photoUrls.map((u, i) => (
-              <img
-                key={i}
-                src={u}
+            {photos.map((p, i) => (
+              <DeletablePhoto
+                key={p.id}
+                photo={p}
                 alt={`Your photo ${i + 1} of this item`}
-                className="h-20 w-20 rounded-lg border border-[var(--border)] object-cover"
               />
             ))}
           </div>
         )}
+        <button
+          type="button"
+          className={`${btnCls} mt-2`}
+          disabled={addPhoto.isPending}
+          onClick={() => photoFileRef.current?.click()}
+        >
+          {addPhoto.isPending ? "Uploading…" : "Upload a photo of this item"}
+        </button>
         <input
           ref={photoFileRef}
           type="file"
           accept="image/*"
           aria-label="Upload a photo of this item"
-          className="mt-2 w-full text-sm text-[var(--text)]"
+          className="hidden"
           onChange={(e) => {
             const file = e.target.files?.[0];
             if (file) addPhoto.mutate(file);
@@ -422,6 +546,14 @@ function ItemEditor({
         <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
           Listing
         </h3>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          The eBay and Vinted titles and descriptions below fill in
+          automatically from this item's fields above (manufacturer, brand,
+          character, series, year, accessories, packaging, condition and
+          condition notes) and update whenever those fields change. If you
+          edit a platform's wording yourself, that platform switches to your
+          wording and stops auto-updating.
+        </p>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label className={labelCls} htmlFor="f-stage">Stage</label>
@@ -445,7 +577,7 @@ function ItemEditor({
               onChange={(e) => setF((p) => ({ ...p, listedState: e.target.value as Item["listedState"] }))}
             >
               <option value="unlisted">Unlisted</option>
-              <option value="draft">Draft</option>
+              <option value="draft">Draft uploaded</option>
               <option value="live">Live</option>
               <option value="ended">Ended</option>
             </select>
@@ -460,13 +592,21 @@ function ItemEditor({
             <input type="checkbox" className="h-5 w-5" checked={onVinted} onChange={(e) => setOnVinted(e.target.checked)} />
             Listed on Vinted
           </label>
-          <TextField label="eBay title" value={f.ebayTitle} onChange={set("ebayTitle")} maxLength={500} />
-          <TextField label="Vinted title" value={f.vintedTitle} onChange={set("vintedTitle")} maxLength={500} />
+          <TextField label="eBay title" value={f.ebayTitle} onChange={(v) => { set("ebayTitle")(v); setEbayManual(true); }} maxLength={500} />
+          <TextField label="Vinted title" value={f.vintedTitle} onChange={(v) => { set("vintedTitle")(v); setVintedManual(true); }} maxLength={500} />
+          <label className="flex items-center gap-2 text-sm text-[var(--text)]">
+            <input type="checkbox" className="h-5 w-5" checked={ebayManual} onChange={(e) => setEbayManual(e.target.checked)} />
+            My own eBay wording — don't auto-fill
+          </label>
+          <label className="flex items-center gap-2 text-sm text-[var(--text)]">
+            <input type="checkbox" className="h-5 w-5" checked={vintedManual} onChange={(e) => setVintedManual(e.target.checked)} />
+            My own Vinted wording — don't auto-fill
+          </label>
         </div>
         <div className="mt-3 grid grid-cols-1 gap-3">
-          <AreaField label="eBay description" value={f.ebayDescription} onChange={set("ebayDescription")} />
-          <AreaField label="Vinted description" value={f.vintedDescription} onChange={set("vintedDescription")} />
-          <AreaField label="Description" value={f.description} onChange={set("description")} />
+          <AreaField label="eBay description" value={f.ebayDescription} onChange={(v) => { set("ebayDescription")(v); setEbayManual(true); }} />
+          <AreaField label="Vinted description" value={f.vintedDescription} onChange={(v) => { set("vintedDescription")(v); setVintedManual(true); }} />
+          <AreaField label="Internal description (your own notes — never shown on eBay or Vinted)" value={f.description} onChange={set("description")} />
         </div>
 
         <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
@@ -542,12 +682,14 @@ function ItemEditor({
 
 function ItemCard({
   item,
+  photos,
   listingTitle,
   selected,
   onToggleSelect,
   onEdit,
 }: {
   item: Item;
+  photos: Photo[];
   listingTitle: string | null;
   selected: boolean;
   onToggleSelect: (id: number) => void;
@@ -561,10 +703,61 @@ function ItemCard({
       await api.updateItem({ id: item.id, fields }),
     onSuccess: invalidate,
   });
+  const photoRef = useRef<HTMLInputElement>(null);
+  const uploadPhoto = useMutation({
+    mutationFn: async (file: File) => {
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      return await api.uploadPhoto({
+        bundleId: item.bundleId,
+        itemId: item.id,
+        dataBase64,
+        mimeType,
+      });
+    },
+    onSuccess: invalidate,
+  });
+  const deleteItem = useMutation({
+    mutationFn: async () => await api.deleteItem({ id: item.id }),
+    onSuccess: invalidate,
+  });
+  const [confirmDeleteItem, setConfirmDeleteItem] = useState(false);
 
   const needsId = !item.idApproved;
   const needsPrice = !item.priceApproved;
-  const ownPhoto = item.photoUrls[0];
+  const name = displayName(item) || "Unnamed item";
+  const nextStage: { key: Stage; label: string } | null =
+    item.stage === "prospects"
+      ? { key: "potential", label: "Potential" }
+      : item.stage === "potential"
+        ? { key: "bought", label: "Bought" }
+        : item.stage === "bought"
+          ? { key: "sold", label: "Sold" }
+          : null;
+  // Bought "what's left to do" checklist. The draft-upload gate is: ID
+  // approved, price approved, at least one photo uploaded, and Condition
+  // and Packaging filled in. There is no send button: the moment the gate
+  // is complete the item queues itself for Muse; if a gate item is later
+  // removed, it unqueues itself.
+  const conditionSet = Boolean(item.condition?.trim());
+  const packagingSet = Boolean(item.packaging?.trim());
+  const draftDone =
+    item.draftState === "draft_uploaded" ||
+    item.listedState === "live" ||
+    item.listedState === "ended";
+  const prepSteps: { label: string; done: boolean }[] =
+    item.stage === "bought"
+      ? [
+          { label: "ID approved", done: item.idApproved },
+          { label: "Price approved", done: item.priceApproved },
+          { label: "Photos uploaded", done: photos.length > 0 },
+          { label: "Condition filled in", done: conditionSet },
+          { label: "Packaging filled in", done: packagingSet },
+          {
+            label: "Queued for Muse draft upload",
+            done: item.draftState !== "not_sent" || draftDone,
+          },
+        ]
+      : [];
 
   return (
     <div
@@ -574,7 +767,7 @@ function ItemCard({
       style={{ borderColor: "var(--border)" }}
     >
       <div className="flex gap-3">
-        <label className="flex items-start pt-1" aria-label={`Select ${item.item || "item"}`}>
+        <label className="flex items-start pt-1" aria-label={`Select ${name}`}>
           <input
             type="checkbox"
             className="h-5 w-5"
@@ -600,30 +793,36 @@ function ItemCard({
           <span className="text-[10px] font-medium text-[var(--dim)]">
             Reference — not your item
           </span>
-          {ownPhoto && (
-            <img
-              src={ownPhoto}
-              alt="Your photo of this item"
-              className="h-16 w-16 rounded-lg border border-[var(--border)] object-cover"
-            />
-          )}
-          {ownPhoto && (
-            <span className="text-[10px] font-medium text-[var(--dim)]">Your photo</span>
-          )}
+          {photos.map((p, i) => (
+            <div key={p.id} className="flex flex-col items-center gap-1">
+              <DeletablePhoto
+                photo={p}
+                alt={`Your photo ${i + 1} of this item`}
+                thumbClassName="h-16 w-16 rounded-lg border border-[var(--border)] object-cover"
+              />
+              <span className="text-[10px] font-medium text-[var(--dim)]">Your photo</span>
+            </div>
+          ))}
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-[var(--text)]">
-              {item.item || "Unnamed item"}
-            </span>
+            <span className="font-semibold text-[var(--text)]">{name}</span>
             {item.dropped && <Chip tone="bad">Dropped</Chip>}
             {listingTitle && <Chip tone="dim">In listing: {listingTitle}</Chip>}
             {item.stage === "bought" && item.listedState === "live" && (
               <Chip tone="ok">Live</Chip>
             )}
-            {item.stage === "bought" && item.listedState === "draft" && (
-              <Chip tone="warn">Draft</Chip>
-            )}
+            {item.stage === "bought" &&
+              item.draftState === "queued" &&
+              item.listedState !== "live" && (
+                <Chip tone="warn">Queued for Muse draft upload</Chip>
+              )}
+            {item.stage === "bought" &&
+              item.draftState === "draft_uploaded" &&
+              item.listedState !== "live" &&
+              item.listedState !== "ended" && (
+                <Chip tone="ok">Draft uploaded</Chip>
+              )}
             {item.stage === "bought" && item.listedState === "unlisted" && (
               <Chip tone="dim">Not listed</Chip>
             )}
@@ -632,10 +831,10 @@ function ItemCard({
             )}
           </div>
           <p className="mt-0.5 text-sm text-[var(--dim)]">
-            {item.series ?? "Series not set"}
-            {item.seriesUncertain && " (uncertain)"}
-            {item.year != null && ` · ${item.year}`}
-            {item.confidence && ` · confidence: ${item.confidence}`}
+            {item.seriesUncertain && "Series uncertain · "}
+            {item.year != null && `${item.year} · `}
+            {item.confidence && `confidence: ${item.confidence}`}
+            {!item.series && "Series not set"}
           </p>
           <p className="mt-1 font-mono text-sm text-[var(--text)]">
             Suggested {gbp(item.priceMid ?? item.listedPrice)}
@@ -683,7 +882,17 @@ function ItemCard({
                 Approve ID
               </button>
             ) : (
-              <Chip tone="ok">ID approved</Chip>
+              <>
+                <Chip tone="ok">ID approved</Chip>
+                <button
+                  type="button"
+                  className={btnCls}
+                  onClick={() => update.mutate({ idApproved: false })}
+                  aria-label={`Unapprove identification for ${name}`}
+                >
+                  Unapprove ID
+                </button>
+              </>
             )}
             {needsPrice ? (
               <button
@@ -694,7 +903,17 @@ function ItemCard({
                 Approve price
               </button>
             ) : (
-              <Chip tone="ok">Price approved</Chip>
+              <>
+                <Chip tone="ok">Price approved</Chip>
+                <button
+                  type="button"
+                  className={btnCls}
+                  onClick={() => update.mutate({ priceApproved: false })}
+                  aria-label={`Unapprove price for ${name}`}
+                >
+                  Unapprove price
+                </button>
+              </>
             )}
             <button type="button" className={btnCls} onClick={() => onEdit(item)}>
               Edit
@@ -702,11 +921,141 @@ function ItemCard({
             <button
               type="button"
               className={btnCls}
+              disabled={uploadPhoto.isPending}
+              onClick={() => photoRef.current?.click()}
+              aria-label={`Upload a photo of ${name}`}
+            >
+              {uploadPhoto.isPending ? "Uploading…" : "Upload photo"}
+            </button>
+            <input
+              ref={photoRef}
+              type="file"
+              accept="image/*"
+              aria-label={`Photo file for ${name}`}
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) uploadPhoto.mutate(file);
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              className={btnCls}
               onClick={() => update.mutate({ dropped: !item.dropped })}
             >
-              {item.dropped ? "Restore" : "Drop listing"}
+              {item.dropped ? "Restore listing" : "Drop listing"}
             </button>
+            {nextStage && (
+              <button
+                type="button"
+                className={btnCls}
+                onClick={() => update.mutate({ stage: nextStage.key })}
+                aria-label={`Move ${name} to ${nextStage.label}`}
+              >
+                Move to {nextStage.label}
+              </button>
+            )}
+            {confirmDeleteItem ? (
+              <>
+                <span className="self-center text-sm font-medium text-[var(--bad)]">
+                  Delete this item?
+                </span>
+                <button
+                  type="button"
+                  className={btnCls}
+                  disabled={deleteItem.isPending}
+                  onClick={() => deleteItem.mutate()}
+                  aria-label={`Confirm delete ${name}`}
+                >
+                  {deleteItem.isPending ? "Deleting…" : "Delete item"}
+                </button>
+                <button
+                  type="button"
+                  className={btnCls}
+                  onClick={() => setConfirmDeleteItem(false)}
+                  aria-label="Cancel delete item"
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className={btnCls}
+                onClick={() => setConfirmDeleteItem(true)}
+                aria-label={`Delete ${name}`}
+              >
+                Delete item
+              </button>
+            )}
           </div>
+          {item.stage === "bought" && !item.dropped && (
+            <div className="mt-3 rounded-lg border border-[var(--border)] p-3">
+              <ol className="flex flex-col gap-0.5">
+                {prepSteps.map((s) => (
+                  <li key={s.label} className="text-sm text-[var(--dim)]">
+                    <span aria-hidden="true">{s.done ? "✓ " : "○ "}</span>
+                    <span className={s.done ? "text-[var(--text)]" : ""}>
+                      {s.label}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {(item.listedState === "draft" ||
+                  item.draftState === "draft_uploaded") && (
+                  <button
+                    type="button"
+                    className={btnCls}
+                    onClick={() =>
+                      update.mutate({
+                        listedState: "live",
+                        listedDate:
+                          item.listedDate ??
+                          new Date().toISOString().slice(0, 10),
+                      })
+                    }
+                  >
+                    Mark listed (live)
+                  </button>
+                )}
+                {item.listedState === "live" && (
+                  <button
+                    type="button"
+                    className={btnCls}
+                    onClick={() => update.mutate({ listedState: "ended" })}
+                  >
+                    Mark ended
+                  </button>
+                )}
+              </div>
+              <div className="mt-2 flex flex-wrap gap-3">
+                <label className="flex items-center gap-2 text-sm text-[var(--text)]">
+                  <input
+                    type="checkbox"
+                    className="h-5 w-5"
+                    checked={item.onEbay}
+                    onChange={(e) =>
+                      update.mutate({ onEbay: e.target.checked })
+                    }
+                  />
+                  Listed on eBay
+                </label>
+                <label className="flex items-center gap-2 text-sm text-[var(--text)]">
+                  <input
+                    type="checkbox"
+                    className="h-5 w-5"
+                    checked={item.onVinted}
+                    onChange={(e) =>
+                      update.mutate({ onVinted: e.target.checked })
+                    }
+                  />
+                  Listed on Vinted
+                </label>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -726,6 +1075,7 @@ function PhotoAssign({
 }) {
   const queryClient = useQueryClient();
   const [target, setTarget] = useState<string>("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const assign = useMutation({
     mutationFn: async (itemId: number | null) =>
       await api.assignPhoto({ photoId: photo.id, itemId }),
@@ -748,7 +1098,7 @@ function PhotoAssign({
       {assigned ? (
         <>
           <span className="flex-1 text-sm text-[var(--text)]">
-            → {assigned.item || "Unnamed item"}
+            → {displayName(assigned) || "Unnamed item"}
           </span>
           <button type="button" className={btnCls} onClick={() => assign.mutate(null)}>
             Unassign
@@ -765,7 +1115,7 @@ function PhotoAssign({
             <option value="">Assign to item…</option>
             {items.map((i) => (
               <option key={i.id} value={i.id}>
-                {i.item || "Unnamed item"}
+                {displayName(i) || "Unnamed item"}
               </option>
             ))}
           </select>
@@ -779,9 +1129,39 @@ function PhotoAssign({
           </button>
         </>
       )}
-      <button type="button" className={btnCls} onClick={() => del.mutate()} aria-label="Delete photo">
-        Delete
-      </button>
+      {confirmDelete ? (
+        <>
+          <span className="text-sm font-medium text-[var(--bad)]">
+            Delete this photo?
+          </span>
+          <button
+            type="button"
+            className={btnCls}
+            disabled={del.isPending}
+            onClick={() => del.mutate()}
+            aria-label="Confirm delete photo"
+          >
+            {del.isPending ? "Deleting…" : "Delete"}
+          </button>
+          <button
+            type="button"
+            className={btnCls}
+            onClick={() => setConfirmDelete(false)}
+            aria-label="Cancel delete photo"
+          >
+            Cancel
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          className={btnCls}
+          onClick={() => setConfirmDelete(true)}
+          aria-label="Delete photo"
+        >
+          Delete
+        </button>
+      )}
     </div>
   );
 }
@@ -794,6 +1174,8 @@ function BundleSection({
   bundle,
   items,
   photos,
+  listings,
+  itemsById,
   listingsById,
   selected,
   onToggleSelect,
@@ -802,6 +1184,8 @@ function BundleSection({
   bundle: Bundle | null;
   items: Item[];
   photos: Photo[];
+  listings: Listing[];
+  itemsById: Map<number, Item>;
   listingsById: Map<number, Listing>;
   selected: Set<number>;
   onToggleSelect: (id: number) => void;
@@ -811,6 +1195,7 @@ function BundleSection({
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: ["flipping"] });
   const [newItemName, setNewItemName] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const addItem = useMutation({
@@ -845,8 +1230,12 @@ function BundleSection({
     onSuccess: invalidate,
   });
   const deleteBundle = useMutation({
-    mutationFn: async () => await api.deleteBundle({ id: bundle?.id ?? 0 }),
-    onSuccess: invalidate,
+    mutationFn: async (deleteItems: boolean) =>
+      await api.deleteBundle({ id: bundle?.id ?? 0, deleteItems }),
+    onSuccess: () => {
+      setConfirmDelete(false);
+      invalidate();
+    },
   });
 
   const bundlePhotos = photos.filter(
@@ -912,10 +1301,48 @@ function BundleSection({
                     : "Sold"}
               </button>
             )}
-            <button type="button" className={btnCls} onClick={() => deleteBundle.mutate()}>
+            <button type="button" className={btnCls} onClick={() => setConfirmDelete(true)}>
               Delete bundle
             </button>
           </div>
+          {confirmDelete && (
+            <div className="mt-3 rounded-lg border border-[var(--bad)] p-3">
+              <p className="text-sm font-semibold text-[var(--text)]">
+                Delete “{bundle.title || "Untitled bundle"}”?
+              </p>
+              <p className="mt-1 text-sm text-[var(--dim)]">
+                The bundle itself goes away, but its {items.length} item
+                {items.length === 1 ? "" : "s"} are <strong>not</strong>{" "}
+                deleted — they stay in this tab as ungrouped items, and their
+                photos stay too. Or delete the items along with the bundle.
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className={btnCls}
+                  disabled={deleteBundle.isPending}
+                  onClick={() => deleteBundle.mutate(false)}
+                >
+                  Delete bundle, keep items
+                </button>
+                <button
+                  type="button"
+                  className={btnCls}
+                  disabled={deleteBundle.isPending}
+                  onClick={() => deleteBundle.mutate(true)}
+                >
+                  Delete bundle and its items
+                </button>
+                <button
+                  type="button"
+                  className={btnPrimaryCls}
+                  onClick={() => setConfirmDelete(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -924,6 +1351,7 @@ function BundleSection({
           <ItemCard
             key={item.id}
             item={item}
+            photos={photos.filter((p) => p.itemId === item.id)}
             listingTitle={
               item.listingId != null
                 ? (listingsById.get(item.listingId)?.title ?? "combined")
@@ -938,6 +1366,8 @@ function BundleSection({
           <p className="text-sm text-[var(--dim)]">No items here yet.</p>
         )}
       </div>
+
+      <ListingsSection listings={listings} itemsById={itemsById} />
 
       <div className="mt-3 flex flex-col gap-2 sm:flex-row">
         <input
@@ -959,28 +1389,40 @@ function BundleSection({
       </div>
 
       <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-sm font-semibold text-[var(--text)]">
-            Bundle photos
-          </span>
-          <span className="text-xs text-[var(--dim)]">
-            Upload against the bundle, then assign each photo to an item.
-          </span>
-        </div>
+        <span className="text-sm font-semibold text-[var(--text)]">
+          Photos for this {bundle ? "bundle" : "group"}
+        </span>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          1. Tap “Upload photos” and pick one or more photos of the bundle —
+          you can take new ones or choose from your library.
+          <br />
+          2. Each photo appears below; use “Assign to item…” to attach it to
+          the right figure.
+          <br />
+          For a photo of just one item, use the “Upload photo” button on that
+          item's card instead — it attaches straight to the item.
+        </p>
+        <button
+          type="button"
+          className={`${btnPrimaryCls} mt-2`}
+          disabled={upload.isPending}
+          onClick={() => fileRef.current?.click()}
+        >
+          {upload.isPending ? "Uploading…" : "Upload photos"}
+        </button>
         <input
           ref={fileRef}
           type="file"
           accept="image/*"
           multiple
           aria-label="Upload bundle photos"
-          className="mt-2 w-full text-sm text-[var(--text)]"
+          className="hidden"
           onChange={(e) => {
             const files = Array.from(e.target.files ?? []);
             if (files.length > 0) upload.mutate(files);
             e.target.value = "";
           }}
         />
-        {upload.isPending && <p className="mt-1 text-sm text-[var(--dim)]">Uploading…</p>}
         <div className="mt-2 flex flex-col gap-2">
           {bundlePhotos.map((p) => (
             <PhotoAssign key={p.id} photo={p} items={items} />
@@ -992,7 +1434,8 @@ function BundleSection({
 }
 
 // ---------------------------------------------------------------------------
-// Combined listings (Bought tab)
+// Combined listings — rendered inside the bundle section their items belong
+// to, so a combined listing never appears outside its bundle.
 // ---------------------------------------------------------------------------
 
 function ListingsSection({
@@ -1014,6 +1457,7 @@ function ListingsSection({
     mutationFn: async (id: number) => await api.dissolveListing({ id }),
     onSuccess: invalidate,
   });
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   if (listings.length === 0) return null;
   return (
     <section className="mb-5">
@@ -1039,7 +1483,10 @@ function ListingsSection({
             </div>
             <p className="mt-1 text-sm text-[var(--dim)]">
               {l.itemIds
-                .map((id) => itemsById.get(id)?.item ?? `#${id}`)
+                .map((id) => {
+                  const it = itemsById.get(id);
+                  return it ? displayName(it) : `#${id}`;
+                })
                 .join(" + ")}
             </p>
             <div className="mt-2 flex flex-wrap gap-2">
@@ -1081,6 +1528,40 @@ function ListingsSection({
               >
                 Split back into singles
               </button>
+              {confirmDeleteId === l.id ? (
+                <>
+                  <span className="self-center text-sm font-medium text-[var(--bad)]">
+                    Delete this listing? The items stay, as individual
+                    listings.
+                  </span>
+                  <button
+                    type="button"
+                    className={btnCls}
+                    disabled={dissolve.isPending}
+                    onClick={() => dissolve.mutate(l.id)}
+                    aria-label={`Confirm delete listing ${l.title || "combined listing"}`}
+                  >
+                    {dissolve.isPending ? "Deleting…" : "Delete listing"}
+                  </button>
+                  <button
+                    type="button"
+                    className={btnCls}
+                    onClick={() => setConfirmDeleteId(null)}
+                    aria-label="Cancel delete listing"
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className={btnCls}
+                  onClick={() => setConfirmDeleteId(l.id)}
+                  aria-label={`Delete listing ${l.title || "combined listing"}`}
+                >
+                  Delete listing
+                </button>
+              )}
             </div>
           </div>
         ))}
@@ -1205,6 +1686,14 @@ export function App() {
       queryClient.invalidateQueries({ queryKey: ["flipping"] });
     },
   });
+  const batchUnapprove = useMutation({
+    mutationFn: async (ids: number[]) =>
+      await api.batchApprove({ itemIds: ids, approveId: false, approvePrice: false }),
+    onSuccess: () => {
+      setSelected(new Set());
+      queryClient.invalidateQueries({ queryKey: ["flipping"] });
+    },
+  });
   const combine = useMutation({
     mutationFn: async () =>
       await api.createListing({
@@ -1272,6 +1761,18 @@ export function App() {
     const it = itemsById.get(id);
     return it && it.stage === tab && it.listingId == null && !it.dropped;
   });
+  const selectedBundleIds = new Set(
+    selectedUngrouped.map((id) => itemsById.get(id)?.bundleId ?? 0),
+  );
+  const combineCrossBundle =
+    selectedUngrouped.length >= 2 && selectedBundleIds.size > 1;
+  const listingsForItems = (list: Item[]): Listing[] => {
+    if (!all) return [];
+    const ids = new Set(list.map((i) => i.id));
+    return all.listings.filter(
+      (l) => l.itemIds.length > 0 && l.itemIds.every((id) => ids.has(id)),
+    );
+  };
 
   return (
     <div className="min-h-screen bg-[var(--bg)]">
@@ -1327,14 +1828,24 @@ export function App() {
                 </button>
               )}
               {selected.size > 0 && (
-                <button
-                  type="button"
-                  className={btnCls}
-                  disabled={batchApprove.isPending}
-                  onClick={() => batchApprove.mutate(Array.from(selected))}
-                >
-                  Approve selected ID + price ({selected.size})
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className={btnCls}
+                    disabled={batchApprove.isPending}
+                    onClick={() => batchApprove.mutate(Array.from(selected))}
+                  >
+                    Approve selected ID + price ({selected.size})
+                  </button>
+                  <button
+                    type="button"
+                    className={btnCls}
+                    disabled={batchUnapprove.isPending}
+                    onClick={() => batchUnapprove.mutate(Array.from(selected))}
+                  >
+                    Unapprove selected ({selected.size})
+                  </button>
+                </>
               )}
             </div>
 
@@ -1342,7 +1853,7 @@ export function App() {
               <AddBundleForm stage={tab} onDone={() => setShowAddBundle(false)} />
             )}
 
-            {selectedUngrouped.length >= 2 && (
+            {selectedUngrouped.length >= 2 && !combineCrossBundle && (
               <div className="mb-4 flex flex-col gap-2 rounded-xl border border-[var(--accent)] bg-[var(--surface)] p-3 sm:flex-row">
                 <input
                   {...FIELDS.createListing.title}
@@ -1363,8 +1874,12 @@ export function App() {
               </div>
             )}
 
-            {tab === "bought" && (
-              <ListingsSection listings={all.listings} itemsById={itemsById} />
+            {combineCrossBundle && (
+              <p className="mb-4 rounded-xl border border-[var(--warn)] bg-[var(--surface)] p-3 text-sm text-[var(--text)]">
+                Those items are in different bundles — a combined listing has
+                to stay within one bundle. Select items from a single bundle
+                to combine them.
+              </p>
             )}
 
             {tabBundles.map((b) => (
@@ -1373,6 +1888,10 @@ export function App() {
                 bundle={b}
                 items={tabItems.filter((i) => i.bundleId === b.id)}
                 photos={all.photos}
+                listings={listingsForItems(
+                  tabItems.filter((i) => i.bundleId === b.id),
+                )}
+                itemsById={itemsById}
                 listingsById={listingsById}
                 selected={selected}
                 onToggleSelect={toggleSelect}
@@ -1385,6 +1904,8 @@ export function App() {
                 bundle={null}
                 items={looseItems}
                 photos={all.photos}
+                listings={listingsForItems(looseItems)}
+                itemsById={itemsById}
                 listingsById={listingsById}
                 selected={selected}
                 onToggleSelect={toggleSelect}
@@ -1406,6 +1927,9 @@ export function App() {
       {editing && (
         <ItemEditor
           item={itemsById.get(editing.id) ?? editing}
+          photos={(data.data?.photos ?? []).filter(
+            (p) => p.itemId === editing.id,
+          )}
           onClose={() => setEditing(null)}
         />
       )}

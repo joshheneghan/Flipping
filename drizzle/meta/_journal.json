@@ -15,6 +15,20 @@
       "when": 1796656759002,
       "tag": "0002_flipping_core_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796658210531,
+      "tag": "0003_listing_copy_manual_flags",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796659806470,
+      "tag": "0004_add_draft_upload_queue",
+      "breakpoints": true
     }
   ]
 }

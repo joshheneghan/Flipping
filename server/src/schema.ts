@@ -73,6 +73,19 @@ export const items = sqliteTable("items", {
   })
     .notNull()
     .default("unlisted"),
+  // Draft-upload queue for Muse: queueing is automatic — the moment a
+  // Bought item's gate is complete (identification and price approved, at
+  // least one photo uploaded, Condition and Packaging filled in) the item
+  // queues itself; if a gate item is later removed it unqueues itself.
+  // Muse then fills the Taxes spreadsheet, pulls the generated
+  // descriptions back in and creates the eBay/Vinted drafts outside the app,
+  // and marks the item draft_uploaded here.
+  draftState: text("draft_state", {
+    enum: ["not_sent", "queued", "draft_uploaded"],
+  })
+    .notNull()
+    .default("not_sent"),
+  draftRequestedAt: integer("draft_requested_at", { mode: "timestamp_ms" }),
   confidence: text("confidence", {
     enum: ["high", "medium", "low", "uncertain"],
   }),
@@ -99,6 +112,14 @@ export const items = sqliteTable("items", {
   recheckReason: text("recheck_reason"),
   referenceImageUrl: text("reference_image_url"),
   referenceBlobKey: text("reference_blob_key"),
+  // Set when Josh edits the generated listing copy himself; while false the
+  // eBay/Vinted title + description are regenerated from the fields above.
+  ebayCopyManual: integer("ebay_copy_manual", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  vintedCopyManual: integer("vinted_copy_manual", { mode: "boolean" })
+    .notNull()
+    .default(false),
   dropped: integer("dropped", { mode: "boolean" }).notNull().default(false),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
