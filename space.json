@@ -1,0 +1,9 @@
+{
+  "description": "A flipping management app for tracking collectible items through prospects, potential purchases, bought stock and sold items.",
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [],
+  "name": "Flipping Management App",
+  "platformVersion": 31,
+  "runtime": "typescript",
+  "slug": "flipping-management-app"
+}
