@@ -142,6 +142,48 @@ function AreaField({
   );
 }
 
+// Dropdown with a blank "Not set" option. A stored value that isn't one of
+// the standard options (older free-text entries) is kept as an extra option
+// so it is never silently dropped.
+function SelectField({
+  label,
+  value,
+  onChange,
+  options,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  options: string[];
+}) {
+  const extra = value !== "" && !options.includes(value) ? [value] : [];
+  return (
+    <div>
+      <span className={labelCls}>{label}</span>
+      <select
+        className={inputCls}
+        aria-label={label}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        <option value="">Not set</option>
+        {[...extra, ...options].map((o) => (
+          <option key={o} value={o}>
+            {o}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+const PACKAGING_OPTIONS = ["Boxed", "Unboxed", "Loose"];
+const CONDITION_OPTIONS = ["Great", "Good", "Okay", "Various conditions"];
+const ACCESSORIES_OPTIONS = [
+  "All accessories pictured",
+  "No additional accessories",
+];
+
 // ---------------------------------------------------------------------------
 // A photo of Josh's item with a Delete control. Deleting asks first
 // ("Delete this photo?" → Delete / Cancel) so a stray tap can't lose it.
@@ -248,7 +290,13 @@ function ItemEditor({
     vintedDescription: s(item.vintedDescription),
     description: s(item.description),
     listedDate: s(item.listedDate),
-    listedPrice: n(item.listedPrice),
+    // On a Bought item the listed price starts from Josh's price where he
+    // set one, otherwise Muse's suggested (median) price.
+    listedPrice: n(
+      item.stage === "bought"
+        ? (item.listedPrice ?? item.joshPrice ?? item.priceMid)
+        : item.listedPrice,
+    ),
     soldPrice: n(item.soldPrice),
     soldDate: s(item.soldDate),
     shippingCosts: n(item.shippingCosts),
@@ -438,9 +486,9 @@ function ItemEditor({
             />
             Series uncertain — don't guess it
           </label>
-          <TextField label="Accessories (Muse fills in — correct if wrong)" value={f.accessories} onChange={set("accessories")} />
-          <TextField label="Packaging (yours to set)" value={f.packaging} onChange={set("packaging")} maxLength={500} />
-          <TextField label="Condition (yours to set)" value={f.condition} onChange={set("condition")} maxLength={200} />
+          <SelectField label="Accessories (Muse fills in — correct if wrong)" value={f.accessories} onChange={set("accessories")} options={ACCESSORIES_OPTIONS} />
+          <SelectField label="Packaging (yours to set)" value={f.packaging} onChange={set("packaging")} options={PACKAGING_OPTIONS} />
+          <SelectField label="Condition (yours to set)" value={f.condition} onChange={set("condition")} options={CONDITION_OPTIONS} />
         </div>
 
         <div className="mt-3 grid grid-cols-1 gap-3">
@@ -448,19 +496,39 @@ function ItemEditor({
           <AreaField label="Additional Comments (optional — your notes, e.g. missing an item)" value={f.additionalComments} onChange={set("additionalComments")} />
         </div>
 
-        <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
-          Price evidence
-        </h3>
-        <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <TextField label="Low" value={f.priceLow} onChange={set("priceLow")} />
-          <TextField label="Median / suggested" value={f.priceMid} onChange={set("priceMid")} />
-          <TextField label="High" value={f.priceHigh} onChange={set("priceHigh")} />
-          <TextField label="Your price" value={f.joshPrice} onChange={set("joshPrice")} />
-        </div>
-        <div className="mt-3 grid grid-cols-1 gap-3">
-          <TextField label="Price basis (e.g. asking prices, not sold)" value={f.priceBasis} onChange={set("priceBasis")} maxLength={300} />
-          <AreaField label="Price rationale" value={f.priceRationale} onChange={set("priceRationale")} />
-        </div>
+        {f.stage === "bought" ? (
+          <>
+            <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
+              Listed price
+            </h3>
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              Approving the price approves this listed price. It starts from
+              your price where you set one, otherwise Muse's suggested
+              price — edit it to whatever you want to list at. If you change
+              it after approving, the price approval comes back off until
+              you approve the new figure.
+            </p>
+            <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <TextField label="Listed price (£)" value={f.listedPrice} onChange={set("listedPrice")} />
+            </div>
+          </>
+        ) : (
+          <>
+            <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
+              Price evidence
+            </h3>
+            <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <TextField label="Low" value={f.priceLow} onChange={set("priceLow")} />
+              <TextField label="Median / suggested" value={f.priceMid} onChange={set("priceMid")} />
+              <TextField label="High" value={f.priceHigh} onChange={set("priceHigh")} />
+              <TextField label="Your price" value={f.joshPrice} onChange={set("joshPrice")} />
+            </div>
+            <div className="mt-3 grid grid-cols-1 gap-3">
+              <TextField label="Price basis (e.g. asking prices, not sold)" value={f.priceBasis} onChange={set("priceBasis")} maxLength={300} />
+              <AreaField label="Price rationale" value={f.priceRationale} onChange={set("priceRationale")} />
+            </div>
+          </>
+        )}
 
         <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
           Reference image
@@ -583,7 +651,9 @@ function ItemEditor({
             </select>
           </div>
           <TextField label="Listed date (YYYY-MM-DD)" value={f.listedDate} onChange={set("listedDate")} maxLength={10} />
-          <TextField label="Listed price (£)" value={f.listedPrice} onChange={set("listedPrice")} />
+          {f.stage !== "bought" && (
+            <TextField label="Listed price (£)" value={f.listedPrice} onChange={set("listedPrice")} />
+          )}
           <label className="flex items-center gap-2 text-sm text-[var(--text)]">
             <input type="checkbox" className="h-5 w-5" checked={onEbay} onChange={(e) => setOnEbay(e.target.checked)} />
             Listed on eBay
@@ -721,6 +791,19 @@ function ItemCard({
     onSuccess: invalidate,
   });
   const [confirmDeleteItem, setConfirmDeleteItem] = useState(false);
+  // Bought items carry ONE price: the listed price. It starts from Josh's
+  // price where he set one, otherwise Muse's suggested (median) price,
+  // and he can edit it inline; the draft is only what's being typed.
+  const effectiveListed = item.listedPrice ?? item.joshPrice ?? item.priceMid;
+  const [listedDraft, setListedDraft] = useState<string | null>(null);
+  const listedShown =
+    listedDraft ?? (effectiveListed == null ? "" : String(effectiveListed));
+  const commitListed = () => {
+    if (listedDraft == null) return;
+    const v = numOrNull(listedDraft);
+    setListedDraft(null);
+    if (v !== item.listedPrice) update.mutate({ listedPrice: v });
+  };
 
   const needsId = !item.idApproved;
   const needsPrice = !item.priceApproved;
@@ -836,32 +919,58 @@ function ItemCard({
             {item.confidence && `confidence: ${item.confidence}`}
             {!item.series && "Series not set"}
           </p>
-          <p className="mt-1 font-mono text-sm text-[var(--text)]">
-            Suggested {gbp(item.priceMid ?? item.listedPrice)}
-            {item.joshPrice != null && (
-              <span className="text-[var(--dim)]"> · yours {gbp(item.joshPrice)}</span>
-            )}
-          </p>
-          {(item.priceLow != null || item.priceMid != null || item.priceHigh != null) && (
-            <p className="font-mono text-xs text-[var(--dim)]">
-              Evidence: low {gbp(item.priceLow)} · median {gbp(item.priceMid)} · high{" "}
-              {gbp(item.priceHigh)}
-              {(item.priceLow == null || item.priceHigh == null) &&
-                " (only a single suggested figure was recorded)"}
-            </p>
-          )}
-          {item.priceRationale && (
-            <p className="text-xs text-[var(--dim)]">{item.priceRationale}</p>
-          )}
-          {item.priceBasis && (
-            <p className="text-xs text-[var(--dim)]">{item.priceBasis}</p>
-          )}
+          {item.stage === "bought" ? (
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <label
+                className="text-sm text-[var(--dim)]"
+                htmlFor={`listed-price-${item.id}`}
+              >
+                Listed price £
+              </label>
+              <input
+                id={`listed-price-${item.id}`}
+                className="w-24 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 font-mono text-sm text-[var(--text)]"
+                inputMode="decimal"
+                aria-label={`Listed price for ${name}`}
+                value={listedShown}
+                onChange={(e) => setListedDraft(e.target.value)}
+                onBlur={commitListed}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter")
+                    (e.target as HTMLInputElement).blur();
+                }}
+              />
+            </div>
+          ) : item.stage !== "sold" ? (
+            <>
+              <p className="mt-1 font-mono text-sm text-[var(--text)]">
+                Suggested {gbp(item.priceMid ?? item.listedPrice)}
+                {item.joshPrice != null && (
+                  <span className="text-[var(--dim)]"> · yours {gbp(item.joshPrice)}</span>
+                )}
+              </p>
+              {(item.priceLow != null || item.priceMid != null || item.priceHigh != null) && (
+                <p className="font-mono text-xs text-[var(--dim)]">
+                  Evidence: low {gbp(item.priceLow)} · median {gbp(item.priceMid)} · high{" "}
+                  {gbp(item.priceHigh)}
+                  {(item.priceLow == null || item.priceHigh == null) &&
+                    " (only a single suggested figure was recorded)"}
+                </p>
+              )}
+              {item.priceRationale && (
+                <p className="text-xs text-[var(--dim)]">{item.priceRationale}</p>
+              )}
+              {item.priceBasis && (
+                <p className="text-xs text-[var(--dim)]">{item.priceBasis}</p>
+              )}
+            </>
+          ) : null}
           {item.stage === "bought" && item.daysSinceListing != null && item.listedDate && (
             <p className="text-xs text-[var(--dim)]">
               Listed {item.daysSinceListing} day{item.daysSinceListing === 1 ? "" : "s"} ago
               {item.onEbay && " · eBay"}
               {item.onVinted && " · Vinted"}
-              {item.listedPrice != null && ` · ${gbp(item.listedPrice)}`}
+              {effectiveListed != null && ` · ${gbp(effectiveListed)}`}
             </p>
           )}
           {item.stage === "sold" && (
@@ -1167,6 +1276,197 @@ function PhotoAssign({
 }
 
 // ---------------------------------------------------------------------------
+// Combined listing card — a listing that groups several items (e.g. the
+// three Reflectors) condenses into ONE card inside its bundle by default.
+// The individual items are hidden until "Show items" is tapped, so editing,
+// approval and photos for each member stay reachable without the bundle
+// showing one card per member plus a separate combined entry.
+// ---------------------------------------------------------------------------
+
+function CombinedListingCard({
+  listing,
+  members,
+  photos,
+  selected,
+  onToggleSelect,
+  onEdit,
+  expanded,
+  onToggleExpanded,
+}: {
+  listing: Listing;
+  members: Item[];
+  photos: Photo[];
+  selected: Set<number>;
+  onToggleSelect: (id: number) => void;
+  onEdit: (item: Item) => void;
+  expanded: boolean;
+  onToggleExpanded: (id: number) => void;
+}) {
+  const queryClient = useQueryClient();
+  const invalidate = () =>
+    queryClient.invalidateQueries({ queryKey: ["flipping"] });
+  const update = useMutation({
+    mutationFn: async (args: Parameters<typeof api.updateListing>[0]) =>
+      await api.updateListing(args),
+    onSuccess: invalidate,
+  });
+  const dissolve = useMutation({
+    mutationFn: async (id: number) => await api.dissolveListing({ id }),
+    onSuccess: invalidate,
+  });
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const combinedPrice =
+    listing.listedPrice ??
+    (members.length > 0
+      ? members.reduce(
+          (sum, m) => sum + (m.joshPrice ?? m.priceMid ?? m.listedPrice ?? 0),
+          0,
+        )
+      : null);
+  const idApprovedCount = members.filter((m) => m.idApproved).length;
+  const priceApprovedCount = members.filter((m) => m.priceApproved).length;
+  const title = listing.title.trim() !== "" ? listing.title : "Combined listing";
+
+  return (
+    <div
+      className="rounded-xl border-2 bg-[var(--surface)] p-3"
+      style={{ borderColor: "var(--accent)" }}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-semibold text-[var(--text)]">{title}</span>
+        <Chip tone="dim">
+          {members.length} item{members.length === 1 ? "" : "s"} combined
+        </Chip>
+        <Chip tone={listing.state === "live" ? "ok" : "dim"}>
+          {listing.state}
+        </Chip>
+        {combinedPrice != null && combinedPrice > 0 && (
+          <span className="font-mono text-sm text-[var(--text)]">
+            {gbp(combinedPrice)}
+            {listing.listedPrice == null && (
+              <span className="text-[var(--dim)]"> (items total)</span>
+            )}
+          </span>
+        )}
+        {listing.onEbay && <Chip tone="dim">eBay</Chip>}
+        {listing.onVinted && <Chip tone="dim">Vinted</Chip>}
+      </div>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        {members.map((m) => displayName(m) || "Unnamed item").join(" + ")}
+      </p>
+      <p className="mt-0.5 text-xs text-[var(--dim)]">
+        ID approved {idApprovedCount}/{members.length} · Price approved{" "}
+        {priceApprovedCount}/{members.length}
+      </p>
+      <div className="mt-2 flex flex-wrap gap-2">
+        <button
+          type="button"
+          className={btnPrimaryCls}
+          onClick={() => onToggleExpanded(listing.id)}
+          aria-expanded={expanded}
+          aria-label={`${expanded ? "Hide" : "Show"} items in ${title}`}
+        >
+          {expanded
+            ? "Hide items"
+            : `Show items (${members.length})`}
+        </button>
+        {listing.state !== "live" ? (
+          <button
+            type="button"
+            className={btnCls}
+            onClick={() => update.mutate({ id: listing.id, state: "live" })}
+          >
+            Mark live
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={btnCls}
+            onClick={() => update.mutate({ id: listing.id, state: "ended" })}
+          >
+            Mark ended
+          </button>
+        )}
+        <button
+          type="button"
+          className={btnCls}
+          onClick={() =>
+            update.mutate({ id: listing.id, onEbay: !listing.onEbay })
+          }
+        >
+          {listing.onEbay ? "Remove eBay" : "Add eBay"}
+        </button>
+        <button
+          type="button"
+          className={btnCls}
+          onClick={() =>
+            update.mutate({ id: listing.id, onVinted: !listing.onVinted })
+          }
+        >
+          {listing.onVinted ? "Remove Vinted" : "Add Vinted"}
+        </button>
+        <button
+          type="button"
+          className={btnCls}
+          onClick={() => dissolve.mutate(listing.id)}
+        >
+          Split back into singles
+        </button>
+        {confirmDelete ? (
+          <>
+            <span className="self-center text-sm font-medium text-[var(--bad)]">
+              Delete this listing? The items stay, as individual listings.
+            </span>
+            <button
+              type="button"
+              className={btnCls}
+              disabled={dissolve.isPending}
+              onClick={() => dissolve.mutate(listing.id)}
+              aria-label={`Confirm delete listing ${title}`}
+            >
+              {dissolve.isPending ? "Deleting…" : "Delete listing"}
+            </button>
+            <button
+              type="button"
+              className={btnCls}
+              onClick={() => setConfirmDelete(false)}
+              aria-label="Cancel delete listing"
+            >
+              Cancel
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className={btnCls}
+            onClick={() => setConfirmDelete(true)}
+            aria-label={`Delete listing ${title}`}
+          >
+            Delete listing
+          </button>
+        )}
+      </div>
+      {expanded && (
+        <div className="mt-3 flex flex-col gap-2 border-t border-[var(--border)] pt-3">
+          {members.map((item) => (
+            <ItemCard
+              key={item.id}
+              item={item}
+              photos={photos.filter((p) => p.itemId === item.id)}
+              listingTitle={title}
+              selected={selected.has(item.id)}
+              onToggleSelect={onToggleSelect}
+              onEdit={onEdit}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Bundle section
 // ---------------------------------------------------------------------------
 
@@ -1196,6 +1496,16 @@ function BundleSection({
     queryClient.invalidateQueries({ queryKey: ["flipping"] });
   const [newItemName, setNewItemName] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [expandedListings, setExpandedListings] = useState<Set<number>>(
+    new Set(),
+  );
+  const toggleExpandedListing = (id: number) =>
+    setExpandedListings((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   const fileRef = useRef<HTMLInputElement>(null);
 
   const addItem = useMutation({
@@ -1347,27 +1657,94 @@ function BundleSection({
       )}
 
       <div className="flex flex-col gap-2">
-        {items.map((item) => (
-          <ItemCard
-            key={item.id}
-            item={item}
-            photos={photos.filter((p) => p.itemId === item.id)}
-            listingTitle={
-              item.listingId != null
-                ? (listingsById.get(item.listingId)?.title ?? "combined")
-                : null
+        {(() => {
+          // Items that belong to a combined listing condense into that
+          // listing's single card (rendered where its first member sits);
+          // the members themselves only appear when the card is expanded.
+          const seenListings = new Set<number>();
+          const nodes: React.ReactNode[] = [];
+          for (const item of items) {
+            if (item.listingId != null) {
+              if (seenListings.has(item.listingId)) continue;
+              seenListings.add(item.listingId);
+              const listing = listingsById.get(item.listingId);
+              const members = items.filter(
+                (i) => i.listingId === item.listingId,
+              );
+              if (listing) {
+                nodes.push(
+                  <CombinedListingCard
+                    key={`listing-${listing.id}`}
+                    listing={listing}
+                    members={members}
+                    photos={photos}
+                    selected={selected}
+                    onToggleSelect={onToggleSelect}
+                    onEdit={onEdit}
+                    expanded={expandedListings.has(listing.id)}
+                    onToggleExpanded={toggleExpandedListing}
+                  />,
+                );
+              } else {
+                // Listing row missing (shouldn't happen): fall back to
+                // showing the members individually so nothing is hidden.
+                for (const m of members) {
+                  nodes.push(
+                    <ItemCard
+                      key={m.id}
+                      item={m}
+                      photos={photos.filter((p) => p.itemId === m.id)}
+                      listingTitle="combined"
+                      selected={selected.has(m.id)}
+                      onToggleSelect={onToggleSelect}
+                      onEdit={onEdit}
+                    />,
+                  );
+                }
+              }
+              continue;
             }
-            selected={selected.has(item.id)}
-            onToggleSelect={onToggleSelect}
-            onEdit={onEdit}
-          />
-        ))}
+            nodes.push(
+              <ItemCard
+                key={item.id}
+                item={item}
+                photos={photos.filter((p) => p.itemId === item.id)}
+                listingTitle={null}
+                selected={selected.has(item.id)}
+                onToggleSelect={onToggleSelect}
+                onEdit={onEdit}
+              />,
+            );
+          }
+          // A combined listing whose members are all outside this section
+          // can't happen (listings are filtered to this section's items),
+          // but render any leftover listing defensively rather than drop it.
+          for (const l of listings) {
+            if (seenListings.has(l.id)) continue;
+            const members = l.itemIds
+              .map((id) => itemsById.get(id))
+              .filter((m): m is Item => m != null);
+            if (members.length === 0) continue;
+            nodes.push(
+              <CombinedListingCard
+                key={`listing-${l.id}`}
+                listing={l}
+                members={members}
+                photos={photos}
+                selected={selected}
+                onToggleSelect={onToggleSelect}
+                onEdit={onEdit}
+                expanded={expandedListings.has(l.id)}
+                onToggleExpanded={toggleExpandedListing}
+              />,
+            );
+          }
+          return nodes;
+        })()}
         {items.length === 0 && (
           <p className="text-sm text-[var(--dim)]">No items here yet.</p>
         )}
       </div>
-
-      <ListingsSection listings={listings} itemsById={itemsById} />
 
       <div className="mt-3 flex flex-col gap-2 sm:flex-row">
         <input
@@ -1428,143 +1805,6 @@ function BundleSection({
             <PhotoAssign key={p.id} photo={p} items={items} />
           ))}
         </div>
-      </div>
-    </section>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Combined listings — rendered inside the bundle section their items belong
-// to, so a combined listing never appears outside its bundle.
-// ---------------------------------------------------------------------------
-
-function ListingsSection({
-  listings,
-  itemsById,
-}: {
-  listings: Listing[];
-  itemsById: Map<number, Item>;
-}) {
-  const queryClient = useQueryClient();
-  const invalidate = () =>
-    queryClient.invalidateQueries({ queryKey: ["flipping"] });
-  const update = useMutation({
-    mutationFn: async (args: Parameters<typeof api.updateListing>[0]) =>
-      await api.updateListing(args),
-    onSuccess: invalidate,
-  });
-  const dissolve = useMutation({
-    mutationFn: async (id: number) => await api.dissolveListing({ id }),
-    onSuccess: invalidate,
-  });
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
-  if (listings.length === 0) return null;
-  return (
-    <section className="mb-5">
-      <h3 className="mb-2 text-base font-semibold text-[var(--text)]">
-        Combined listings
-      </h3>
-      <div className="flex flex-col gap-2">
-        {listings.map((l) => (
-          <div
-            key={l.id}
-            className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3"
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold text-[var(--text)]">
-                {l.title || "Combined listing"}
-              </span>
-              <Chip tone={l.state === "live" ? "ok" : "dim"}>{l.state}</Chip>
-              {l.listedPrice != null && (
-                <span className="font-mono text-sm">{gbp(l.listedPrice)}</span>
-              )}
-              {l.onEbay && <Chip tone="dim">eBay</Chip>}
-              {l.onVinted && <Chip tone="dim">Vinted</Chip>}
-            </div>
-            <p className="mt-1 text-sm text-[var(--dim)]">
-              {l.itemIds
-                .map((id) => {
-                  const it = itemsById.get(id);
-                  return it ? displayName(it) : `#${id}`;
-                })
-                .join(" + ")}
-            </p>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {l.state !== "live" ? (
-                <button
-                  type="button"
-                  className={btnCls}
-                  onClick={() => update.mutate({ id: l.id, state: "live" })}
-                >
-                  Mark live
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className={btnCls}
-                  onClick={() => update.mutate({ id: l.id, state: "ended" })}
-                >
-                  Mark ended
-                </button>
-              )}
-              <button
-                type="button"
-                className={btnCls}
-                onClick={() => update.mutate({ id: l.id, onEbay: !l.onEbay })}
-              >
-                {l.onEbay ? "Remove eBay" : "Add eBay"}
-              </button>
-              <button
-                type="button"
-                className={btnCls}
-                onClick={() => update.mutate({ id: l.id, onVinted: !l.onVinted })}
-              >
-                {l.onVinted ? "Remove Vinted" : "Add Vinted"}
-              </button>
-              <button
-                type="button"
-                className={btnCls}
-                onClick={() => dissolve.mutate(l.id)}
-              >
-                Split back into singles
-              </button>
-              {confirmDeleteId === l.id ? (
-                <>
-                  <span className="self-center text-sm font-medium text-[var(--bad)]">
-                    Delete this listing? The items stay, as individual
-                    listings.
-                  </span>
-                  <button
-                    type="button"
-                    className={btnCls}
-                    disabled={dissolve.isPending}
-                    onClick={() => dissolve.mutate(l.id)}
-                    aria-label={`Confirm delete listing ${l.title || "combined listing"}`}
-                  >
-                    {dissolve.isPending ? "Deleting…" : "Delete listing"}
-                  </button>
-                  <button
-                    type="button"
-                    className={btnCls}
-                    onClick={() => setConfirmDeleteId(null)}
-                    aria-label="Cancel delete listing"
-                  >
-                    Cancel
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className={btnCls}
-                  onClick={() => setConfirmDeleteId(l.id)}
-                  aria-label={`Delete listing ${l.title || "combined listing"}`}
-                >
-                  Delete listing
-                </button>
-              )}
-            </div>
-          </div>
-        ))}
       </div>
     </section>
   );
@@ -1657,6 +1897,7 @@ export function App() {
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [showAddBundle, setShowAddBundle] = useState(false);
   const [combineTitle, setCombineTitle] = useState("");
+  const [combineConfirm, setCombineConfirm] = useState(false);
   const seededRef = useRef(false);
 
   const data = useQuery({
@@ -1695,15 +1936,15 @@ export function App() {
     },
   });
   const combine = useMutation({
-    mutationFn: async () =>
-      await api.createListing({
-        itemIds: Array.from(selected),
+    mutationFn: async (ids: number[]) =>
+      await api.mergeItems({
+        itemIds: ids,
         title: combineTitle,
-        listedPrice: null,
       }),
     onSuccess: () => {
       setSelected(new Set());
       setCombineTitle("");
+      setCombineConfirm(false);
       queryClient.invalidateQueries({ queryKey: ["flipping"] });
     },
   });
@@ -1757,15 +1998,18 @@ export function App() {
   const unapprovedIds = tabItems
     .filter((i) => !i.dropped && (!i.idApproved || !i.priceApproved))
     .map((i) => i.id);
-  const selectedUngrouped = Array.from(selected).filter((id) => {
+  // Combining merges the selected items into ONE item (the individual
+  // rows stop existing), so any selected item in this tab counts —
+  // including ones still grouped under an old combined listing.
+  const selectedForMerge = Array.from(selected).filter((id) => {
     const it = itemsById.get(id);
-    return it && it.stage === tab && it.listingId == null && !it.dropped;
+    return it && it.stage === tab && !it.dropped;
   });
   const selectedBundleIds = new Set(
-    selectedUngrouped.map((id) => itemsById.get(id)?.bundleId ?? 0),
+    selectedForMerge.map((id) => itemsById.get(id)?.bundleId ?? 0),
   );
   const combineCrossBundle =
-    selectedUngrouped.length >= 2 && selectedBundleIds.size > 1;
+    selectedForMerge.length >= 2 && selectedBundleIds.size > 1;
   const listingsForItems = (list: Item[]): Listing[] => {
     if (!all) return [];
     const ids = new Set(list.map((i) => i.id));
@@ -1853,32 +2097,61 @@ export function App() {
               <AddBundleForm stage={tab} onDone={() => setShowAddBundle(false)} />
             )}
 
-            {selectedUngrouped.length >= 2 && !combineCrossBundle && (
-              <div className="mb-4 flex flex-col gap-2 rounded-xl border border-[var(--accent)] bg-[var(--surface)] p-3 sm:flex-row">
-                <input
-                  {...FIELDS.createListing.title}
-                  className={inputCls}
-                  placeholder="Listing title for the combined items (e.g. Thundercracker + Skywarp)"
-                  aria-label="Combined listing title"
-                  value={combineTitle}
-                  onChange={(e) => setCombineTitle(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className={btnPrimaryCls}
-                  disabled={combine.isPending}
-                  onClick={() => combine.mutate()}
-                >
-                  Combine {selectedUngrouped.length} into one listing
-                </button>
+            {selectedForMerge.length >= 2 && !combineCrossBundle && (
+              <div className="mb-4 rounded-xl border border-[var(--accent)] bg-[var(--surface)] p-3">
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    {...FIELDS.mergeItems.title}
+                    className={inputCls}
+                    placeholder="Name for the combined item (optional — blank uses Character + Series)"
+                    aria-label="Combined item name"
+                    value={combineTitle}
+                    onChange={(e) => setCombineTitle(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className={btnPrimaryCls}
+                    disabled={combine.isPending}
+                    onClick={() => setCombineConfirm(true)}
+                  >
+                    Combine {selectedForMerge.length} into one item
+                  </button>
+                </div>
+                {combineConfirm && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium text-[var(--bad)]">
+                      Combine into one item? The {selectedForMerge.length}{" "}
+                      individual items will be replaced by a single item
+                      with their prices added together and their photos
+                      moved over — this can't be split back afterwards.
+                    </span>
+                    <button
+                      type="button"
+                      className={btnCls}
+                      disabled={combine.isPending}
+                      onClick={() => combine.mutate(selectedForMerge)}
+                      aria-label="Confirm combine into one item"
+                    >
+                      {combine.isPending ? "Combining…" : "Combine into one item"}
+                    </button>
+                    <button
+                      type="button"
+                      className={btnCls}
+                      onClick={() => setCombineConfirm(false)}
+                      aria-label="Cancel combine"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
             {combineCrossBundle && (
               <p className="mb-4 rounded-xl border border-[var(--warn)] bg-[var(--surface)] p-3 text-sm text-[var(--text)]">
-                Those items are in different bundles — a combined listing has
-                to stay within one bundle. Select items from a single bundle
-                to combine them.
+                Those items are in different bundles — combining has to stay
+                within one bundle. Select items from a single bundle to
+                combine them into one item.
               </p>
             )}
 

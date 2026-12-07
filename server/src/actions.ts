@@ -6,7 +6,7 @@
 // No field on an item is mandatory: partial records save and progress.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, eq, isNotNull } from "drizzle-orm";
+import { asc, eq, inArray, isNotNull } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 
@@ -396,6 +396,266 @@ function splitEven(total: number, n: number): number[] {
   return parts;
 }
 
+// ---------------------------------------------------------------------------
+// Merging items. Combining items means ONE item as a whole: the selected
+// rows merge into a single item record (the lowest-id row survives) and the
+// merged-away rows are deleted. Prices that were split across the rows are
+// summed back together (so the three Reflector rows at £25 + £25 + £24.99
+// Muse / £26.67 + £26.67 + £26.66 Josh become one item at £74.99 / £80).
+// Photos move to the surviving item; approval only carries over when every
+// merged row had it; the bundle is preserved.
+// ---------------------------------------------------------------------------
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function sumNullable(
+  rows: ItemRow[],
+  pick: (r: ItemRow) => number | null,
+): number | null {
+  const vals = rows
+    .map(pick)
+    .filter((v): v is number => v != null);
+  if (vals.length === 0) return null;
+  return round2(vals.reduce((a, b) => a + b, 0));
+}
+
+function joinDistinct(
+  values: (string | null | undefined)[],
+  sep: string,
+): string | null {
+  const seen: string[] = [];
+  for (const v of values) {
+    const t = (v ?? "").trim();
+    if (t !== "" && !seen.some((s) => s.toLowerCase() === t.toLowerCase())) {
+      seen.push(t);
+    }
+  }
+  return seen.length === 0 ? null : seen.join(sep);
+}
+
+async function mergeItemRows(
+  ctx: Ctx,
+  itemIds: number[],
+  titleOverride: string,
+): Promise<{ keeperId: number; deletedIds: number[] }> {
+  const db = ctx.db<typeof schema>();
+  const uniqueIds = Array.from(new Set(itemIds));
+  if (uniqueIds.length < 2) {
+    throw new Error("Select at least two items to combine into one item.");
+  }
+  const allRows = await db.select().from(schema.items);
+  const rows = allRows
+    .filter((r) => uniqueIds.includes(r.id))
+    .sort((a, b) => a.id - b.id);
+  if (rows.length !== uniqueIds.length) {
+    throw new Error("Some of those items no longer exist — refresh and try again.");
+  }
+  const bundleIds = new Set(rows.map((r) => r.bundleId ?? 0));
+  if (bundleIds.size > 1) {
+    throw new Error(
+      "Combined items have to stay within one bundle — select items from a single bundle.",
+    );
+  }
+  const stages = new Set(rows.map((r) => r.stage));
+  if (stages.size > 1) {
+    throw new Error("Only items in the same tab can be combined into one item.");
+  }
+  const keeper = rows[0];
+  if (!keeper) throw new Error("No items to combine.");
+  const rest = rows.slice(1);
+
+  const character =
+    titleOverride.trim() !== ""
+      ? titleOverride.trim()
+      : joinDistinct(
+          rows.map((r) => r.character),
+          " + ",
+        );
+  const itemName =
+    titleOverride.trim() !== ""
+      ? titleOverride.trim()
+      : (character ?? keeper.item);
+  const confidenceRank: Record<string, number> = {
+    high: 3,
+    medium: 2,
+    low: 1,
+    uncertain: 0,
+  };
+  const confidences = rows
+    .map((r) => r.confidence)
+    .filter((c): c is NonNullable<ItemRow["confidence"]> => c != null);
+  const worstConfidence =
+    confidences.length === 0
+      ? keeper.confidence
+      : confidences.reduce((worst, c) =>
+          (confidenceRank[c] ?? 0) < (confidenceRank[worst] ?? 0) ? c : worst,
+        );
+  const listedRank: Record<string, number> = {
+    unlisted: 0,
+    draft: 1,
+    ended: 2,
+    live: 3,
+  };
+  const listedState = rows.reduce(
+    (best, r) =>
+      (listedRank[r.listedState] ?? 0) > (listedRank[best] ?? 0)
+        ? r.listedState
+        : best,
+    keeper.listedState,
+  );
+  const listedDates = rows
+    .map((r) => r.listedDate)
+    .filter((d): d is string => d != null)
+    .sort();
+  const years = Array.from(
+    new Set(rows.map((r) => r.year).filter((y): y is number => y != null)),
+  );
+
+  const patch: Partial<typeof schema.items.$inferInsert> = {
+    item: itemName,
+    character,
+    series: joinDistinct(
+      rows.map((r) => r.series),
+      " + ",
+    ),
+    manufacturer: joinDistinct(
+      rows.map((r) => r.manufacturer),
+      " / ",
+    ),
+    brand: joinDistinct(
+      rows.map((r) => r.brand),
+      " / ",
+    ),
+    year: years.length === 1 ? (years[0] ?? null) : keeper.year,
+    accessories: joinDistinct(
+      rows.map((r) => r.accessories),
+      "; ",
+    ),
+    packaging: joinDistinct(
+      rows.map((r) => r.packaging),
+      " / ",
+    ),
+    condition: joinDistinct(
+      rows.map((r) => r.condition),
+      " / ",
+    ),
+    conditionNotes: joinDistinct(
+      rows.map((r) => r.conditionNotes),
+      "\n",
+    ),
+    additionalComments: joinDistinct(
+      rows.map((r) => r.additionalComments),
+      "\n",
+    ),
+    description: joinDistinct(
+      rows.map((r) => r.description),
+      "\n",
+    ),
+    // Prices were split across the individual rows — sum them back into
+    // the single combined item's totals.
+    joshPrice: sumNullable(rows, (r) => r.joshPrice),
+    priceMid: sumNullable(rows, (r) => r.priceMid),
+    priceLow: sumNullable(rows, (r) => r.priceLow),
+    priceHigh: sumNullable(rows, (r) => r.priceHigh),
+    originalPrice: sumNullable(rows, (r) => r.originalPrice),
+    listedPrice: sumNullable(rows, (r) => r.listedPrice),
+    soldPrice: sumNullable(rows, (r) => r.soldPrice),
+    shippingCosts: sumNullable(rows, (r) => r.shippingCosts),
+    protection: sumNullable(rows, (r) => r.protection),
+    vat: sumNullable(rows, (r) => r.vat),
+    priceRationale: keeper.priceRationale,
+    priceBasis: keeper.priceBasis,
+    // Approval carries over only when every merged item had it — a
+    // partly-approved set still needs Josh's review as one item.
+    idApproved: rows.every((r) => r.idApproved),
+    priceApproved: rows.every((r) => r.priceApproved),
+    confidence: worstConfidence,
+    seriesUncertain: rows.some((r) => r.seriesUncertain),
+    recheckUsed: rows.some((r) => r.recheckUsed),
+    recheckReason: joinDistinct(
+      rows.map((r) => r.recheckReason),
+      "; ",
+    ),
+    originalIdentification: joinDistinct(
+      rows.map((r) => r.originalIdentification),
+      "; ",
+    ),
+    onEbay: rows.some((r) => r.onEbay),
+    onVinted: rows.some((r) => r.onVinted),
+    sold: rows.every((r) => r.sold),
+    soldOn: joinDistinct(
+      rows.map((r) => r.soldOn),
+      " / ",
+    ),
+    listedDate: listedDates[0] ?? null,
+    listedState,
+    draftState: rows.some((r) => r.draftState === "draft_uploaded")
+      ? "draft_uploaded"
+      : "not_sent",
+    draftRequestedAt: null,
+    listingId: null,
+    dropped: rows.every((r) => r.dropped),
+  };
+  await db
+    .update(schema.items)
+    .set(patch)
+    .where(eq(schema.items.id, keeper.id));
+
+  // Photos of the merged-away items belong to the combined item now.
+  const listingIds = new Set(
+    rows.map((r) => r.listingId).filter((id): id is number => id != null),
+  );
+  for (const row of rest) {
+    await db
+      .update(schema.photos)
+      .set({ itemId: keeper.id })
+      .where(eq(schema.photos.itemId, row.id));
+    await db.delete(schema.items).where(eq(schema.items.id, row.id));
+  }
+  // Any combined-listing grouping the merged items belonged to is gone:
+  // the merged item IS the listing now. Delete the grouping row once no
+  // remaining item references it.
+  for (const lid of listingIds) {
+    const remaining = await db
+      .select({ id: schema.items.id })
+      .from(schema.items)
+      .where(eq(schema.items.listingId, lid))
+      .limit(1);
+    if (remaining.length === 0) {
+      await db.delete(schema.listings).where(eq(schema.listings.id, lid));
+    }
+  }
+
+  // Regenerate listing copy from the merged fields for any platform Josh
+  // hasn't taken manual control of on the surviving item.
+  const mergedRows = await db
+    .select()
+    .from(schema.items)
+    .where(eq(schema.items.id, keeper.id))
+    .limit(1);
+  const merged = mergedRows[0];
+  if (merged && (!merged.ebayCopyManual || !merged.vintedCopyManual)) {
+    const copy = generatedCopy(merged);
+    const copyPatch: Partial<typeof schema.items.$inferInsert> = {};
+    if (!merged.ebayCopyManual) {
+      copyPatch.ebayTitle = copy.ebayTitle;
+      copyPatch.ebayDescription = copy.ebayDescription;
+    }
+    if (!merged.vintedCopyManual) {
+      copyPatch.vintedTitle = copy.vintedTitle;
+      copyPatch.vintedDescription = copy.vintedDescription;
+    }
+    await db
+      .update(schema.items)
+      .set(copyPatch)
+      .where(eq(schema.items.id, keeper.id));
+  }
+  await syncDraftQueue(ctx, keeper.id);
+  return { keeperId: keeper.id, deletedIds: rest.map((r) => r.id) };
+}
+
 const okResponse = z.object({ ok: z.literal(true) });
 
 export const Actions = {
@@ -780,7 +1040,7 @@ export const Actions = {
 
   updateItem: defineAction({
     description:
-      "Updates any subset of an item's fields (Taxes Listings fields plus approval, pricing and listing state). No field is mandatory.",
+      "Updates any subset of an item's fields (Taxes Listings fields plus approval, pricing and listing state). No field is mandatory. On a Bought item, price approval approves the listed price (started from Josh's price where present, otherwise the suggested price), and editing the listed price afterwards removes the price approval until it is re-approved.",
     request: z.object({
       id: z.number().int().positive(),
       fields: z.object({
@@ -838,6 +1098,38 @@ export const Actions = {
       for (const [k, v] of Object.entries(args.fields)) {
         if (v !== undefined) {
           (patch as Record<string, unknown>)[k] = v;
+        }
+      }
+      // Bought price approval approves the Listed price. The listed price
+      // starts from Josh's price where he set one, otherwise Muse's
+      // suggested (median) price: approving the price while no listed price
+      // is stored yet records that figure as the listed price. Editing the
+      // listed price to a different figure afterwards takes the price
+      // approval back off until Josh re-approves it.
+      const beforeRows = await db
+        .select()
+        .from(schema.items)
+        .where(eq(schema.items.id, args.id))
+        .limit(1);
+      const before = beforeRows[0];
+      if (before && before.stage === "bought") {
+        const effectivePrice =
+          before.listedPrice ?? before.joshPrice ?? before.priceMid;
+        if (
+          patch.priceApproved === true &&
+          patch.listedPrice === undefined &&
+          before.listedPrice == null &&
+          effectivePrice != null
+        ) {
+          patch.listedPrice = effectivePrice;
+        }
+        if (
+          patch.listedPrice !== undefined &&
+          patch.priceApproved === undefined &&
+          before.priceApproved &&
+          patch.listedPrice !== effectivePrice
+        ) {
+          patch.priceApproved = false;
         }
       }
       // Moving an item to Sold keeps the sold flag in step.
@@ -913,15 +1205,27 @@ export const Actions = {
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const db = ctx.db<typeof schema>();
-      const statements: BatchItem<"sqlite">[] = args.itemIds.map((id) =>
-        db
+      const rows = await db
+        .select()
+        .from(schema.items)
+        .where(inArray(schema.items.id, args.itemIds));
+      const statements: BatchItem<"sqlite">[] = rows.map((row) => {
+        const set: Partial<typeof schema.items.$inferInsert> = {
+          idApproved: args.approveId,
+          priceApproved: args.approvePrice,
+        };
+        // Approving a Bought item's price approves its listed price —
+        // record the starting figure (Josh's price where present,
+        // otherwise the suggested price) when none is stored yet.
+        if (args.approvePrice && row.stage === "bought" && row.listedPrice == null) {
+          const start = row.joshPrice ?? row.priceMid;
+          if (start != null) set.listedPrice = start;
+        }
+        return db
           .update(schema.items)
-          .set({
-            idApproved: args.approveId,
-            priceApproved: args.approvePrice,
-          })
-          .where(eq(schema.items.id, id)),
-      );
+          .set(set)
+          .where(eq(schema.items.id, row.id));
+      });
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
       // Approving can complete the draft-upload gate; unapproving breaks it.
@@ -1356,6 +1660,71 @@ export const Actions = {
       }
       ctx.invalidateQueries();
       return { cleared };
+    },
+  }),
+
+  mergeItems: defineAction({
+    description:
+      "Combines two or more items into ONE single item: the selected rows merge into one item record (character + series name, split prices summed back together, photos moved over, approval kept only when every item had it, bundle preserved) and the merged-away rows are deleted. This replaces the old grouping behaviour — there is no separate listing and no split-back afterwards.",
+    request: z.object({
+      itemIds: z.array(z.number().int().positive()).min(2).max(100),
+      title: z.string().max(300).default(""),
+    }),
+    response: z.object({ id: z.number(), deletedIds: z.array(z.number()) }),
+    async handler(ctx, args) {
+      const result = await mergeItemRows(ctx, args.itemIds, args.title);
+      ctx.invalidateQueries();
+      return { id: result.keeperId, deletedIds: result.deletedIds };
+    },
+  }),
+
+  condenseCombinedListing: defineAction({
+    description:
+      "One-off condense: merges every item grouped under the given combined listing into ONE single item (split prices summed back together, photos moved over) and deletes the listing grouping. Used to turn the Reflector listing (id 2, items 67/68/69) into one Reflector Siege Deluxe item at £80 Josh / £74.99 Muse. Safe to run again — once the listing is gone or has fewer than two items it does nothing.",
+    request: z.object({ listingId: z.number().int().positive() }),
+    response: z.object({
+      merged: z.boolean(),
+      itemId: z.number().nullable(),
+      deletedIds: z.array(z.number()),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.items)
+        .where(eq(schema.items.listingId, args.listingId));
+      if (rows.length < 2) {
+        // Already condensed (or never grouped): make sure no empty
+        // grouping row is left behind.
+        if (rows.length <= 1) {
+          const listingRows = await db
+            .select({ id: schema.listings.id })
+            .from(schema.listings)
+            .where(eq(schema.listings.id, args.listingId));
+          if (listingRows.length > 0 && rows.length === 0) {
+            await db
+              .delete(schema.listings)
+              .where(eq(schema.listings.id, args.listingId));
+          }
+        }
+        ctx.invalidateQueries();
+        return {
+          merged: false,
+          itemId: rows[0]?.id ?? null,
+          deletedIds: [] as number[],
+        };
+      }
+      const result = await mergeItemRows(
+        ctx,
+        rows.map((r) => r.id),
+        "",
+      );
+      ctx.invalidateQueries();
+      return {
+        merged: true,
+        itemId: result.keeperId,
+        deletedIds: result.deletedIds,
+      };
     },
   }),
 
