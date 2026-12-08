@@ -6,7 +6,7 @@
 // No field on an item is mandatory: partial records save and progress.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, eq, inArray, isNotNull } from "drizzle-orm";
+import { asc, desc, eq, inArray, isNotNull } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 
@@ -17,6 +17,8 @@ const draftStateEnum = z.enum(["not_sent", "queued", "draft_uploaded"]);
 
 const itemOut = z.object({
   id: z.number(),
+  ref: z.string().nullable(),
+  mergedFrom: z.string().nullable(),
   bundleId: z.number().nullable(),
   listingId: z.number().nullable(),
   item: z.string(),
@@ -47,6 +49,12 @@ const itemOut = z.object({
   vat: z.number().nullable(),
   total: z.number().nullable(),
   soldOn: z.string().nullable(),
+  taxesRow: z.number().nullable(),
+  taxesSyncedAt: z.string().nullable(),
+  ebayListingId: z.string().nullable(),
+  vintedListingId: z.string().nullable(),
+  soldSyncedAt: z.string().nullable(),
+  payoutDate: z.string().nullable(),
   stage: stageEnum,
   listedState: listedStateEnum,
   draftState: draftStateEnum,
@@ -74,6 +82,186 @@ const itemOut = z.object({
 });
 
 type ItemRow = typeof schema.items.$inferSelect;
+
+// ---------------------------------------------------------------------------
+// Data hardening: stable IDs and the audit trail.
+//
+// Every item carries one stable public ref ("FLIP-00001") and every bundle
+// one of its own ("LOT-00001"), derived from the row id, assigned once and
+// never changed or reused — the handle linking prospect, purchase, photos,
+// Taxes row and platform listings. The audit trail (item_events) is
+// append-only: approvals, corrections, rechecks, stage moves, queue
+// transitions and merges are recorded as they happen, and Muse's original
+// identification/price stay on the item row, never overwritten.
+// ---------------------------------------------------------------------------
+
+function refForItem(id: number): string {
+  return `FLIP-${String(id).padStart(5, "0")}`;
+}
+
+function refForBundle(id: number): string {
+  return `LOT-${String(id).padStart(5, "0")}`;
+}
+
+type EventKind = (typeof schema.itemEvents.$inferInsert)["kind"];
+
+async function logItemEvent(
+  ctx: Ctx,
+  itemId: number,
+  kind: EventKind,
+  detail: string,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db.insert(schema.itemEvents).values({ itemId, kind, detail });
+}
+
+// One-line summary of what an item is identified as, for audit details.
+function idSummary(row: ItemRow): string {
+  const parts = [row.character ?? row.item, row.series]
+    .map((p) => (p ?? "").trim())
+    .filter((p) => p !== "");
+  let out = parts.join(" — ");
+  const maker = [row.manufacturer, row.brand]
+    .map((p) => (p ?? "").trim())
+    .filter((p) => p !== "")
+    .join(" ");
+  const extras = [maker, row.year != null ? String(row.year) : ""]
+    .filter((p) => p !== "")
+    .join(", ");
+  if (extras !== "") out = out === "" ? extras : `${out} (${extras})`;
+  return out === "" ? "Unnamed item" : out;
+}
+
+function gbpText(n: number | null | undefined): string {
+  return n == null ? "no price set" : `£${n.toFixed(2)}`;
+}
+
+// The price figure an approval refers to: the listed price where one is
+// stored, otherwise Josh's price, otherwise Muse's suggested price.
+function effectivePrice(row: ItemRow): number | null {
+  return row.listedPrice ?? row.joshPrice ?? row.priceMid;
+}
+
+const STAGE_LABELS: Record<string, string> = {
+  prospects: "Prospects",
+  potential: "Potential",
+  bought: "Bought",
+  sold: "Sold",
+};
+
+// Diffs a before/after pair of item rows and appends the audit events the
+// change represents: approval flips, identification/price corrections
+// (only once Muse has proposed something — an original identification or
+// price on the row, or a standing approval — so plain first-time data entry
+// doesn't flood the trail), stage moves and recorded sales.
+async function logItemChanges(
+  ctx: Ctx,
+  before: ItemRow,
+  after: ItemRow,
+): Promise<void> {
+  const events: { kind: EventKind; detail: string }[] = [];
+
+  if (before.idApproved !== after.idApproved) {
+    events.push(
+      after.idApproved
+        ? {
+            kind: "approved_id",
+            detail: `Identification approved: ${idSummary(after)}.`,
+          }
+        : {
+            kind: "unapproved_id",
+            detail: "Identification approval removed.",
+          },
+    );
+  }
+  if (before.priceApproved !== after.priceApproved) {
+    if (after.priceApproved) {
+      events.push({
+        kind: "approved_price",
+        detail: `Price approved at ${gbpText(effectivePrice(after))}.`,
+      });
+    } else {
+      const priceMoved =
+        before.listedPrice !== after.listedPrice &&
+        before.listedPrice != null &&
+        after.listedPrice != null;
+      events.push({
+        kind: "unapproved_price",
+        detail: priceMoved
+          ? `Price approval removed — the listed price changed from ${gbpText(before.listedPrice)} to ${gbpText(after.listedPrice)}.`
+          : "Price approval removed.",
+      });
+    }
+  }
+
+  const idChanged =
+    before.item !== after.item ||
+    before.character !== after.character ||
+    before.series !== after.series ||
+    before.manufacturer !== after.manufacturer ||
+    before.brand !== after.brand ||
+    before.year !== after.year;
+  if (
+    idChanged &&
+    (before.originalIdentification != null || before.idApproved)
+  ) {
+    events.push({
+      kind: "id_corrected",
+      detail:
+        `Identification edited: "${idSummary(before)}" → "${idSummary(after)}".` +
+        (after.originalIdentification
+          ? ` Muse's original identification is kept on the item: "${after.originalIdentification}".`
+          : ""),
+    });
+  }
+
+  const priceParts: string[] = [];
+  const priceField = (
+    label: string,
+    a: number | null,
+    b: number | null,
+  ) => {
+    if (a !== b) priceParts.push(`${label} ${gbpText(a)} → ${gbpText(b)}`);
+  };
+  priceField("Suggested price", before.priceMid, after.priceMid);
+  priceField("Low", before.priceLow, after.priceLow);
+  priceField("High", before.priceHigh, after.priceHigh);
+  priceField("Your price", before.joshPrice, after.joshPrice);
+  priceField("Listed price", before.listedPrice, after.listedPrice);
+  if (
+    priceParts.length > 0 &&
+    (before.originalPrice != null || before.priceApproved)
+  ) {
+    events.push({
+      kind: "price_corrected",
+      detail:
+        `Price edited: ${priceParts.join("; ")}.` +
+        (after.originalPrice != null
+          ? ` Muse's original suggested price (${gbpText(after.originalPrice)}) is kept on the item.`
+          : ""),
+    });
+  }
+
+  if (before.stage !== after.stage) {
+    events.push({
+      kind: "stage_changed",
+      detail: `Moved from ${STAGE_LABELS[before.stage] ?? before.stage} to ${STAGE_LABELS[after.stage] ?? after.stage}.`,
+    });
+  }
+  if (!before.sold && after.sold) {
+    events.push({
+      kind: "sold_recorded",
+      detail:
+        `Recorded as sold${after.soldOn ? ` on ${after.soldOn}` : ""}` +
+        `${after.soldPrice != null ? ` for ${gbpText(after.soldPrice)}` : ""}` +
+        `${after.soldDate ? ` on ${after.soldDate}` : ""}.`,
+    });
+  }
+
+  for (const e of events) {
+    await logItemEvent(ctx, after.id, e.kind, e.detail);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Automatic draft-upload queue. Josh does not send items for upload himself:
@@ -113,11 +301,23 @@ async function syncDraftQueue(ctx: Ctx, itemId: number): Promise<void> {
       .update(schema.items)
       .set({ draftState: "queued", draftRequestedAt: new Date() })
       .where(eq(schema.items.id, itemId));
+    await logItemEvent(
+      ctx,
+      itemId,
+      "draft_queued",
+      "Queued automatically for Muse draft upload — identification and price approved, photo uploaded, condition and packaging filled in.",
+    );
   } else if (!complete && row.draftState === "queued") {
     await db
       .update(schema.items)
       .set({ draftState: "not_sent", draftRequestedAt: null })
       .where(eq(schema.items.id, itemId));
+    await logItemEvent(
+      ctx,
+      itemId,
+      "draft_unqueued",
+      "Came back out of the draft-upload queue — something the upload needs was taken away or unapproved.",
+    );
   }
 }
 
@@ -246,6 +446,8 @@ async function toItemOut(
         (row.vat ?? 0);
   return {
     id: row.id,
+    ref: row.ref,
+    mergedFrom: row.mergedFrom,
     bundleId: row.bundleId,
     listingId: row.listingId,
     item: row.item,
@@ -276,6 +478,12 @@ async function toItemOut(
     vat: row.vat,
     total,
     soldOn: row.soldOn,
+    taxesRow: row.taxesRow,
+    taxesSyncedAt: row.taxesSyncedAt ? row.taxesSyncedAt.toISOString() : null,
+    ebayListingId: row.ebayListingId,
+    vintedListingId: row.vintedListingId,
+    soldSyncedAt: row.soldSyncedAt ? row.soldSyncedAt.toISOString() : null,
+    payoutDate: row.payoutDate,
     stage: row.stage,
     listedState: row.listedState,
     draftState: row.draftState,
@@ -509,12 +717,39 @@ async function mergeItemRows(
     .map((r) => r.listedDate)
     .filter((d): d is string => d != null)
     .sort();
+  // Provenance for the combined item: every row going into the merge,
+  // including anything an earlier merge already brought in. The merged-away
+  // rows are deleted below and cannot be split back out — this record and
+  // the audit event are what preserves where the combined item came from.
+  const mergedIn = rows.map((r) => ({
+    ref: r.ref ?? refForItem(r.id),
+    name: idSummary(r),
+  }));
+  let priorMerged: { ref: string; name: string }[] = [];
+  if (keeper.mergedFrom) {
+    try {
+      const parsed: unknown = JSON.parse(keeper.mergedFrom);
+      if (Array.isArray(parsed)) {
+        priorMerged = parsed.filter(
+          (p): p is { ref: string; name: string } =>
+            typeof p === "object" &&
+            p !== null &&
+            typeof (p as { ref?: unknown }).ref === "string" &&
+            typeof (p as { name?: unknown }).name === "string",
+        );
+      }
+    } catch {
+      priorMerged = [];
+    }
+  }
+  const mergedFrom = JSON.stringify([...priorMerged, ...mergedIn]);
   const years = Array.from(
     new Set(rows.map((r) => r.year).filter((y): y is number => y != null)),
   );
 
   const patch: Partial<typeof schema.items.$inferInsert> = {
     item: itemName,
+    mergedFrom,
     character,
     series: joinDistinct(
       rows.map((r) => r.series),
@@ -653,6 +888,14 @@ async function mergeItemRows(
       .where(eq(schema.items.id, keeper.id));
   }
   await syncDraftQueue(ctx, keeper.id);
+  await logItemEvent(
+    ctx,
+    keeper.id,
+    "merged_into",
+    `Combined from ${mergedIn.length} items into one: ${mergedIn
+      .map((m) => `${m.name} (${m.ref})`)
+      .join(", ")} — the separate items no longer exist and can't be split back. Prices that were split across them were summed back together.`,
+  );
   return { keeperId: keeper.id, deletedIds: rest.map((r) => r.id) };
 }
 
@@ -667,6 +910,7 @@ export const Actions = {
       bundles: z.array(
         z.object({
           id: z.number(),
+          ref: z.string().nullable(),
           title: z.string(),
           source: z.string(),
           sourceUrl: z.string().nullable(),
@@ -744,6 +988,7 @@ export const Actions = {
       return {
         bundles: bundleRows.map((b) => ({
           id: b.id,
+          ref: b.ref,
           title: b.title,
           source: b.source,
           sourceUrl: b.sourceUrl,
@@ -813,6 +1058,10 @@ export const Actions = {
         .returning({ id: schema.bundles.id });
       const bundle = inserted[0];
       if (!bundle) throw new Error("seed: bundle insert returned no rows");
+      await db
+        .update(schema.bundles)
+        .set({ ref: refForBundle(bundle.id) })
+        .where(eq(schema.bundles.id, bundle.id));
 
       const values: (typeof schema.items.$inferInsert)[] = [];
       const rationale =
@@ -895,6 +1144,17 @@ export const Actions = {
         v.vintedDescription = copy.vintedDescription;
       }
       await db.insert(schema.items).values(values);
+      // Stable IDs for the seeded items, assigned from their row ids.
+      const seededItems = await db
+        .select({ id: schema.items.id })
+        .from(schema.items)
+        .where(eq(schema.items.bundleId, bundle.id));
+      for (const si of seededItems) {
+        await db
+          .update(schema.items)
+          .set({ ref: refForItem(si.id) })
+          .where(eq(schema.items.id, si.id));
+      }
       ctx.invalidateQueries();
       return { seeded: true, itemCount: values.length };
     },
@@ -928,6 +1188,11 @@ export const Actions = {
         .returning({ id: schema.bundles.id });
       const row = rows[0];
       if (!row) throw new Error("addBundle: insert returned no rows");
+      // The stable lot ID is derived from the row id and never changes.
+      await db
+        .update(schema.bundles)
+        .set({ ref: refForBundle(row.id) })
+        .where(eq(schema.bundles.id, row.id));
       ctx.invalidateQueries();
       return { id: row.id };
     },
@@ -1033,6 +1298,19 @@ export const Actions = {
         .returning({ id: schema.items.id });
       const row = rows[0];
       if (!row) throw new Error("addItem: insert returned no rows");
+      // The stable item ID is derived from the row id and never changes —
+      // it follows the item through every stage, its photos, its Taxes row
+      // and both platform listings.
+      await db
+        .update(schema.items)
+        .set({ ref: refForItem(row.id) })
+        .where(eq(schema.items.id, row.id));
+      await logItemEvent(
+        ctx,
+        row.id,
+        "created",
+        `Item added in ${STAGE_LABELS[args.stage] ?? args.stage} as ${refForItem(row.id)}.`,
+      );
       ctx.invalidateQueries();
       return { id: row.id };
     },
@@ -1071,6 +1349,10 @@ export const Actions = {
         protection: z.number().min(0).max(100000).nullable().optional(),
         vat: z.number().min(0).max(100000).nullable().optional(),
         soldOn: z.string().max(120).nullable().optional(),
+        taxesRow: z.number().int().min(1).max(100000).nullable().optional(),
+        ebayListingId: z.string().max(64).nullable().optional(),
+        vintedListingId: z.string().max(64).nullable().optional(),
+        payoutDate: z.string().max(10).nullable().optional(),
         stage: stageEnum.optional(),
         listedState: listedStateEnum.optional(),
         draftState: draftStateEnum.optional(),
@@ -1166,6 +1448,10 @@ export const Actions = {
           .set(copyPatch)
           .where(eq(schema.items.id, args.id));
       }
+      // Audit trail: record what this edit changed — approval flips,
+      // identification/price corrections, stage moves, recorded sales —
+      // against the row as it stood before the edit.
+      if (before && row) await logItemChanges(ctx, before, row);
       // Any edit can complete or break the draft-upload gate (approvals,
       // condition, packaging, stage) — keep the queue in step automatically.
       await syncDraftQueue(ctx, args.id);
@@ -1229,7 +1515,21 @@ export const Actions = {
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
       // Approving can complete the draft-upload gate; unapproving breaks it.
-      for (const id of args.itemIds) await syncDraftQueue(ctx, id);
+      // The approval flips themselves go on each item's audit trail.
+      const beforeById = new Map(rows.map((r) => [r.id, r]));
+      for (const id of args.itemIds) {
+        const beforeRow = beforeById.get(id);
+        if (beforeRow) {
+          const afterRows = await db
+            .select()
+            .from(schema.items)
+            .where(eq(schema.items.id, id))
+            .limit(1);
+          const afterRow = afterRows[0];
+          if (afterRow) await logItemChanges(ctx, beforeRow, afterRow);
+        }
+        await syncDraftQueue(ctx, id);
+      }
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -1268,6 +1568,14 @@ export const Actions = {
           priceApproved: false,
         })
         .where(eq(schema.items.id, args.id));
+      await logItemEvent(
+        ctx,
+        args.id,
+        "recheck_requested",
+        args.reason.trim() !== ""
+          ? `Recheck requested: "${args.reason.trim()}" — identification and price approvals were reset for the recheck.`
+          : "Recheck requested — identification and price approvals were reset for the recheck.",
+      );
       // A recheck unapproves both — a queued item comes back out of the queue.
       await syncDraftQueue(ctx, args.id);
       ctx.invalidateQueries();
@@ -1343,6 +1651,12 @@ export const Actions = {
         .update(schema.items)
         .set({ draftState: "queued", draftRequestedAt: new Date() })
         .where(eq(schema.items.id, args.id));
+      await logItemEvent(
+        ctx,
+        args.id,
+        "draft_queued",
+        "Queued for Muse draft upload — the gate was re-checked by hand and is complete.",
+      );
       ctx.invalidateQueries();
       return { ok: true, error: null };
     },
@@ -1371,6 +1685,14 @@ export const Actions = {
           .update(schema.items)
           .set({ draftState: "draft_uploaded" })
           .where(eq(schema.items.id, args.id));
+      }
+      if (row && row.draftState !== "draft_uploaded") {
+        await logItemEvent(
+          ctx,
+          args.id,
+          "draft_uploaded",
+          "Muse created the eBay/Vinted drafts for this item (Taxes row filled in and generated descriptions pulled back).",
+        );
       }
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -1725,6 +2047,112 @@ export const Actions = {
         itemId: result.keeperId,
         deletedIds: result.deletedIds,
       };
+    },
+  }),
+
+  getItemHistory: defineAction({
+    description:
+      "Returns one item's audit trail — approvals, unapprovals, identification and price corrections, rechecks, stage moves, draft-queue transitions, draft uploads, sales and merges — newest first.",
+    request: z.object({ itemId: z.number().int().positive() }),
+    response: z.object({
+      events: z.array(
+        z.object({
+          id: z.number(),
+          kind: z.string(),
+          detail: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.itemEvents)
+        .where(eq(schema.itemEvents.itemId, args.itemId))
+        .orderBy(desc(schema.itemEvents.id));
+      return {
+        events: rows.map((e) => ({
+          id: e.id,
+          kind: e.kind,
+          detail: e.detail,
+          createdAt: e.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  backfillHardening: defineAction({
+    description:
+      "One-off data-hardening backfill: assigns the stable FLIP-/LOT- IDs to any item or bundle that doesn't have one yet, and opens every item's audit trail with a single entry recording the state the item was in when the trail was added (stage, approvals, Muse's original identification and price, draft state) — earlier history isn't invented, the trail is live from that entry on. No existing field on any item or bundle is changed. Safe to run again.",
+    request: z.object({}),
+    response: z.object({
+      itemRefsAssigned: z.number(),
+      bundleRefsAssigned: z.number(),
+      stateRecorded: z.number(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      let itemRefsAssigned = 0;
+      let bundleRefsAssigned = 0;
+      let stateRecorded = 0;
+
+      const bundleRows = await db.select().from(schema.bundles);
+      for (const b of bundleRows) {
+        if (b.ref != null) continue;
+        await db
+          .update(schema.bundles)
+          .set({ ref: refForBundle(b.id) })
+          .where(eq(schema.bundles.id, b.id));
+        bundleRefsAssigned += 1;
+      }
+
+      const itemRows = await db.select().from(schema.items);
+      for (const row of itemRows) {
+        if (row.ref == null) {
+          await db
+            .update(schema.items)
+            .set({ ref: refForItem(row.id) })
+            .where(eq(schema.items.id, row.id));
+          itemRefsAssigned += 1;
+        }
+        const existing = await db
+          .select({ id: schema.itemEvents.id })
+          .from(schema.itemEvents)
+          .where(eq(schema.itemEvents.itemId, row.id))
+          .limit(1);
+        if (existing.length > 0) continue;
+        const parts: string[] = [
+          `State recorded when the audit trail was added: in ${STAGE_LABELS[row.stage] ?? row.stage}`,
+          `identification ${row.idApproved ? "approved" : "not approved"}`,
+          `price ${row.priceApproved ? "approved" : "not approved"}`,
+        ];
+        if (row.originalIdentification) {
+          parts.push(
+            `Muse's original identification "${row.originalIdentification}"`,
+          );
+        }
+        if (row.originalPrice != null) {
+          parts.push(
+            `original suggested price ${gbpText(row.originalPrice)}`,
+          );
+        }
+        if (row.draftState === "queued") {
+          parts.push("queued for Muse draft upload");
+        } else if (row.draftState === "draft_uploaded") {
+          parts.push("drafts already uploaded");
+        }
+        if (row.sold) parts.push("recorded as sold");
+        await logItemEvent(
+          ctx,
+          row.id,
+          "state_recorded",
+          `${parts.join("; ")}.`,
+        );
+        stateRecorded += 1;
+      }
+      ctx.invalidateQueries();
+      return { itemRefsAssigned, bundleRefsAssigned, stateRecorded };
     },
   }),
 

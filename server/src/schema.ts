@@ -7,11 +7,19 @@
 //          at most one listing; ungrouped items list on their own).
 // photos:  uploaded photo blobs, either against a whole bundle (unassigned)
 //          or assigned to one item.
+// item_events: the audit trail — approvals, unapprovals, corrections,
+//          rechecks, stage moves, draft-queue transitions and merges,
+//          appended as they happen and never rewritten.
 
 import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const bundles = sqliteTable("bundles", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  // Stable public ID for the lot ("LOT-00001"), assigned once when the
+  // bundle is created (or by the hardening backfill) and never changed or
+  // reused — the handle that links the prospect listing, the purchase and
+  // every item inside it.
+  ref: text("ref"),
   title: text("title").notNull().default(""),
   source: text("source").notNull().default(""),
   sourceUrl: text("source_url"),
@@ -32,6 +40,16 @@ export const bundles = sqliteTable("bundles", {
 
 export const items = sqliteTable("items", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  // Stable public ID ("FLIP-00001"), assigned once when the item is created
+  // (or by the hardening backfill) and never changed or reused — the one ID
+  // that links this item as a prospect, a purchase, its photos, its Taxes
+  // spreadsheet row and its eBay/Vinted listings.
+  ref: text("ref"),
+  // When items were combined into this one, a JSON list of what went in:
+  // [{ ref, name }] for each merged-away item. Merging deletes the original
+  // rows and cannot be undone; this record (plus the audit trail) is what
+  // preserves where the combined item came from.
+  mergedFrom: text("merged_from"),
   bundleId: integer("bundle_id").references(() => bundles.id),
   listingId: integer("listing_id"),
   // Taxes Listings columns
@@ -62,6 +80,18 @@ export const items = sqliteTable("items", {
   protection: real("protection"),
   vat: real("vat"),
   soldOn: text("sold_on"), // Ebay | Vinted | In Person | other free text
+  // Sync links for the later Taxes / eBay / Vinted passes. These are only
+  // ever recorded, never written out by the app itself yet: the Taxes
+  // Listings row this item maps to, when it was last synced there, the
+  // platform listing IDs once drafts/listings exist, when the sale was
+  // last synced, and the date the money actually arrived (eBay pays out
+  // about a day after the sale; Vinted releases after delivery).
+  taxesRow: integer("taxes_row"),
+  taxesSyncedAt: integer("taxes_synced_at", { mode: "timestamp_ms" }),
+  ebayListingId: text("ebay_listing_id"),
+  vintedListingId: text("vinted_listing_id"),
+  soldSyncedAt: integer("sold_synced_at", { mode: "timestamp_ms" }),
+  payoutDate: text("payout_date"), // YYYY-MM-DD the money was received
   // Identification / pricing workflow
   stage: text("stage", {
     enum: ["prospects", "potential", "bought", "sold"],
@@ -147,6 +177,40 @@ export const photos = sqliteTable("photos", {
   itemId: integer("item_id"),
   blobKey: text("blob_key").notNull(),
   contentType: text("content_type").notNull().default("image/jpeg"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Append-only audit trail for one item: every approval, unapproval,
+// correction, recheck, stage move, draft-queue transition, draft upload,
+// sale and merge, recorded when it happens. Muse's original identification
+// and price stay on the item row itself (originalIdentification /
+// originalPrice); the trail shows how the current values were reached from
+// them, so an approval or correction never silently overwrites the record.
+export const itemEvents = sqliteTable("item_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  itemId: integer("item_id").notNull(),
+  kind: text("kind", {
+    enum: [
+      "created",
+      "state_recorded",
+      "approved_id",
+      "unapproved_id",
+      "approved_price",
+      "unapproved_price",
+      "id_corrected",
+      "price_corrected",
+      "recheck_requested",
+      "stage_changed",
+      "merged_into",
+      "draft_queued",
+      "draft_unqueued",
+      "draft_uploaded",
+      "sold_recorded",
+    ],
+  }).notNull(),
+  detail: text("detail").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

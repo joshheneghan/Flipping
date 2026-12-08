@@ -61,6 +61,98 @@ function displayName(item: Item): string {
   return [base, suffix, series].filter((p) => p !== "").join(" ");
 }
 
+// A combined item records what went into it as JSON on the item itself
+// (the merged-away rows are deleted and can't be split back out).
+function parseMergedFrom(item: Item): { ref: string; name: string }[] {
+  if (!item.mergedFrom) return [];
+  try {
+    const parsed: unknown = JSON.parse(item.mergedFrom);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (p): p is { ref: string; name: string } =>
+        typeof p === "object" &&
+        p !== null &&
+        typeof (p as { ref?: unknown }).ref === "string" &&
+        typeof (p as { name?: unknown }).name === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+const EVENT_LABELS: Record<string, string> = {
+  created: "Added",
+  state_recorded: "Starting point",
+  approved_id: "ID approved",
+  unapproved_id: "ID approval removed",
+  approved_price: "Price approved",
+  unapproved_price: "Price approval removed",
+  id_corrected: "Identification corrected",
+  price_corrected: "Price corrected",
+  recheck_requested: "Recheck requested",
+  stage_changed: "Moved",
+  merged_into: "Combined",
+  draft_queued: "Queued for draft upload",
+  draft_unqueued: "Out of the draft queue",
+  draft_uploaded: "Drafts uploaded",
+  sold_recorded: "Sold",
+};
+
+function fmtWhen(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("en-GB", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+// The item's audit trail: approvals, corrections, rechecks, moves, queue
+// changes, merges and sales, in the order they happened (newest first).
+function ItemHistory({ itemId }: { itemId: number }) {
+  const history = useQuery({
+    queryKey: ["itemHistory", itemId],
+    queryFn: async () => await api.getItemHistory({ itemId }),
+  });
+  if (history.isPending) {
+    return <p className="text-sm text-[var(--dim)]">Loading history…</p>;
+  }
+  if (history.isError) {
+    return (
+      <p className="text-sm text-[var(--dim)]">
+        The history couldn't be loaded just now.
+      </p>
+    );
+  }
+  const events = history.data.events;
+  if (events.length === 0) {
+    return (
+      <p className="text-sm text-[var(--dim)]">
+        Nothing recorded yet — approvals, corrections and moves will show up
+        here as they happen.
+      </p>
+    );
+  }
+  return (
+    <ul className="flex flex-col gap-2">
+      {events.map((e) => (
+        <li key={e.id} className="text-sm">
+          <span className="font-medium text-[var(--text)]">
+            {EVENT_LABELS[e.kind] ?? e.kind}
+          </span>{" "}
+          <span className="text-[var(--dim)]">{fmtWhen(e.createdAt)}</span>
+          {e.detail && (
+            <span className="block text-[var(--dim)]">{e.detail}</span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function Chip({
   children,
   tone,
@@ -303,6 +395,10 @@ function ItemEditor({
     protection: n(item.protection),
     vat: n(item.vat),
     soldOn: s(item.soldOn),
+    taxesRow: n(item.taxesRow),
+    ebayListingId: s(item.ebayListingId),
+    vintedListingId: s(item.vintedListingId),
+    payoutDate: s(item.payoutDate),
     stage: item.stage as Stage,
     listedState: item.listedState,
     confidence: item.confidence ?? "",
@@ -362,6 +458,13 @@ function ItemEditor({
           protection: numOrNull(f.protection),
           vat: numOrNull(f.vat),
           soldOn: f.soldOn || null,
+          taxesRow: (() => {
+            const v = numOrNull(f.taxesRow);
+            return v == null ? null : Math.round(v);
+          })(),
+          ebayListingId: f.ebayListingId.trim() || null,
+          vintedListingId: f.vintedListingId.trim() || null,
+          payoutDate: f.payoutDate || null,
           stage: f.stage,
           listedState: f.listedState,
           confidence: f.confidence === "" ? null : (f.confidence as Item["confidence"]),
@@ -438,6 +541,34 @@ function ItemEditor({
             Close
           </button>
         </div>
+
+        {item.ref && (
+          <p className="mb-3 text-sm text-[var(--dim)]">
+            Item ID{" "}
+            <span className="font-mono font-medium text-[var(--text)]">
+              {item.ref}
+            </span>{" "}
+            — this ID never changes. It's the one link between this item as a
+            prospect, the purchase, its photos, its row in the Taxes
+            spreadsheet and its eBay and Vinted listings.
+          </p>
+        )}
+
+        {(() => {
+          const merged = parseMergedFrom(item);
+          if (merged.length === 0) return null;
+          return (
+            <div className="mb-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 text-sm text-[var(--dim)]">
+              <p className="font-medium text-[var(--text)]">Combined item</p>
+              <p className="mt-1">
+                Combined from{" "}
+                {merged.map((m) => `${m.name} (${m.ref})`).join(", ")}. The
+                items that went into it no longer exist separately and can't
+                be split back out.
+              </p>
+            </div>
+          );
+        })()}
 
         {item.originalIdentification && (
           <p className="mb-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 text-sm text-[var(--dim)]">
@@ -699,6 +830,29 @@ function ItemEditor({
         </div>
 
         <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
+          Sync &amp; links
+        </h3>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          Where this item lives outside the app. The Taxes row is the row
+          number on the Taxes spreadsheet's Listings tab; the listing IDs
+          link it to its eBay and Vinted listings once they exist. Nothing
+          here is written out automatically yet — these are the links the
+          Taxes and sold syncs will use.
+        </p>
+        <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <TextField label="Taxes spreadsheet row" value={f.taxesRow} onChange={set("taxesRow")} />
+          <TextField label="Money received date (YYYY-MM-DD)" value={f.payoutDate} onChange={set("payoutDate")} maxLength={10} />
+          <TextField label="eBay listing ID" value={f.ebayListingId} onChange={set("ebayListingId")} maxLength={64} />
+          <TextField label="Vinted listing ID" value={f.vintedListingId} onChange={set("vintedListingId")} maxLength={64} />
+        </div>
+        <p className="mt-2 text-sm text-[var(--dim)]">
+          Last synced to the Taxes spreadsheet:{" "}
+          {item.taxesSyncedAt ? fmtWhen(item.taxesSyncedAt) : "not yet"} ·
+          Sale last synced:{" "}
+          {item.soldSyncedAt ? fmtWhen(item.soldSyncedAt) : "not yet"}
+        </p>
+
+        <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
           Recheck
         </h3>
         {item.recheckUsed ? (
@@ -727,6 +881,16 @@ function ItemEditor({
           </div>
         )}
         {recheckMsg && <p className="mt-2 text-sm text-[var(--warn)]">{recheckMsg}</p>}
+
+        <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
+          History
+        </h3>
+        <p className="mt-1 mb-2 text-sm text-[var(--dim)]">
+          Everything that's happened to this item — approvals, corrections,
+          moves and merges. Muse's original identification and price stay on
+          the item itself, so nothing here overwrites them.
+        </p>
+        <ItemHistory itemId={item.id} />
 
         <div className="mt-6 flex gap-2">
           <button
@@ -891,6 +1055,9 @@ function ItemCard({
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold text-[var(--text)]">{name}</span>
             {item.dropped && <Chip tone="bad">Dropped</Chip>}
+            {parseMergedFrom(item).length > 0 && (
+              <Chip tone="dim">Combined item</Chip>
+            )}
             {listingTitle && <Chip tone="dim">In listing: {listingTitle}</Chip>}
             {item.stage === "bought" && item.listedState === "live" && (
               <Chip tone="ok">Live</Chip>
@@ -914,6 +1081,7 @@ function ItemCard({
             )}
           </div>
           <p className="mt-0.5 text-sm text-[var(--dim)]">
+            {item.ref && <span className="font-mono">{item.ref} · </span>}
             {item.seriesUncertain && "Series uncertain · "}
             {item.year != null && `${item.year} · `}
             {item.confidence && `confidence: ${item.confidence}`}
@@ -1565,6 +1733,11 @@ function BundleSection({
             <h3 className="text-base font-semibold text-[var(--text)]">
               {bundle.title || "Untitled bundle"}
             </h3>
+            {bundle.ref && (
+              <span className="font-mono text-xs text-[var(--dim)]">
+                {bundle.ref}
+              </span>
+            )}
             {bundle.source && <Chip tone="dim">{bundle.source}</Chip>}
             {bundle.purchasePrice != null && (
               <span className="font-mono text-sm text-[var(--text)]">
@@ -2048,7 +2221,10 @@ function TaxesTable({ items }: { items: Item[] }) {
       <p className="mb-2 text-sm text-[var(--dim)]">
         Every field from the Taxes Listings tab, edited right here — changes
         save when you tap out of a cell. Days Since Listing and Total work
-        themselves out from the other fields. Changing a Bought item's
+        themselves out from the other fields. Each item's FLIP- ID is shown
+        under its name — that ID never changes, and the Taxes row and
+        listing ID columns at the end link the item to its spreadsheet row
+        and its eBay/Vinted listings. Changing a Bought item's
         listed price takes its price approval off until you re-approve it,
         and typing your own eBay or Vinted title or description stops the
         generated wording overwriting it.
@@ -2090,6 +2266,10 @@ function TaxesTable({ items }: { items: Item[] }) {
               <th scope="col" className={thCls}>Sold On</th>
               <th scope="col" className={thCls}>ID approved</th>
               <th scope="col" className={thCls}>Price approved</th>
+              <th scope="col" className={thCls}>Taxes row</th>
+              <th scope="col" className={thCls}>eBay listing ID</th>
+              <th scope="col" className={thCls}>Vinted listing ID</th>
+              <th scope="col" className={thCls}>Money received</th>
             </tr>
           </thead>
           <tbody>
@@ -2117,6 +2297,11 @@ function TaxesTable({ items }: { items: Item[] }) {
                       maxLength={300}
                       onCommit={(v) => save(item.id, { item: v })}
                     />
+                    {item.ref && (
+                      <div className="px-1 font-mono text-[10px] text-[var(--dim)]">
+                        {item.ref}
+                      </div>
+                    )}
                   </td>
                   <td className={tdCls}>
                     <TableTextCell
@@ -2405,13 +2590,54 @@ function TaxesTable({ items }: { items: Item[] }) {
                       {item.priceApproved ? "Price ✓" : "Price —"}
                     </button>
                   </td>
+                  <td className={tdCls}>
+                    <TableNumCell
+                      value={item.taxesRow}
+                      ariaLabel={`Taxes spreadsheet row for ${name}`}
+                      onCommit={(v) =>
+                        save(item.id, {
+                          taxesRow: v == null ? null : Math.round(v),
+                        })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.ebayListingId)}
+                      ariaLabel={`eBay listing ID for ${name}`}
+                      maxLength={64}
+                      onCommit={(v) =>
+                        save(item.id, { ebayListingId: v.trim() || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.vintedListingId)}
+                      ariaLabel={`Vinted listing ID for ${name}`}
+                      maxLength={64}
+                      onCommit={(v) =>
+                        save(item.id, { vintedListingId: v.trim() || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.payoutDate)}
+                      ariaLabel={`Money received date for ${name}`}
+                      maxLength={10}
+                      onCommit={(v) =>
+                        save(item.id, { payoutDate: v || null })
+                      }
+                    />
+                  </td>
                 </tr>
               );
             })}
             {items.length === 0 && (
               <tr>
                 <td
-                  colSpan={31}
+                  colSpan={35}
                   className="px-3 py-6 text-center text-sm text-[var(--dim)]"
                 >
                   No items in this tab yet.
