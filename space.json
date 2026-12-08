@@ -3,7 +3,7 @@
   "entry": "client/dist/index.html",
   "managedCronJobs": [],
   "name": "Flipping Management App",
-  "platformVersion": 32,
+  "platformVersion": 33,
   "runtime": "typescript",
   "slug": "flipping-management-app"
 }

@@ -92,7 +92,7 @@ const labelCls = "block text-xs font-medium text-[var(--dim)] mb-1";
 const btnCls =
   "rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm font-medium text-[var(--text)]";
 const btnPrimaryCls =
-  "rounded-lg bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-white";
+  "rounded-lg bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-[var(--on-accent)]";
 
 function TextField({
   label,
@@ -1887,12 +1887,552 @@ function AddBundleForm({ stage, onDone }: { stage: Stage; onDone: () => void }) 
 }
 
 // ---------------------------------------------------------------------------
+// Taxes spreadsheet view — every Taxes Listings field for the items in the
+// current tab, one row per item, edited inline in the cell. Cells save when
+// you tap/click out of them (or press Enter); dropdowns and checkboxes save
+// straight away. Nothing is mandatory: clearing a cell clears the field.
+// Days Since Listing and Total are worked out from the other fields, so
+// they are shown read-only, exactly like the spreadsheet formulas.
+// Editing eBay/Vinted titles or descriptions here counts as Josh's own
+// wording for that platform (same as in the item editor), so the generated
+// copy stops overwriting it. On Bought items the Listed price cell shows
+// the effective price (listed, else Josh's, else suggested) and saving a
+// different figure writes it as the listed price — the server then takes
+// the price approval off until it is re-approved, same as everywhere else.
+// ---------------------------------------------------------------------------
+
+type ItemFields = Parameters<typeof api.updateItem>[0]["fields"];
+
+const cellInputCls =
+  "w-full min-w-28 rounded-md border border-transparent bg-transparent px-2 py-1.5 text-sm text-[var(--text)] hover:border-[var(--border)] focus:border-[var(--accent)] focus:bg-[var(--surface)] focus:outline-none";
+const cellNumCls = `${cellInputCls} min-w-20 font-mono`;
+const cellAreaCls = `${cellInputCls} min-w-44`;
+const cellSelectCls =
+  "w-full min-w-32 rounded-md border border-transparent bg-transparent px-1 py-1.5 text-sm text-[var(--text)] hover:border-[var(--border)] focus:border-[var(--accent)] focus:bg-[var(--surface)] focus:outline-none";
+const thCls =
+  "whitespace-nowrap px-2 py-2 text-left text-xs font-semibold text-[var(--dim)]";
+const tdCls = "px-1 py-1 align-top";
+
+function TableTextCell({
+  value,
+  ariaLabel,
+  onCommit,
+  area = false,
+  maxLength,
+}: {
+  value: string;
+  ariaLabel: string;
+  onCommit: (v: string) => void;
+  area?: boolean;
+  maxLength?: number;
+}) {
+  const [draft, setDraft] = useState(value);
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (!focused) setDraft(value);
+  }, [value, focused]);
+  const commit = () => {
+    setFocused(false);
+    if (draft !== value) onCommit(draft);
+  };
+  if (area) {
+    return (
+      <textarea
+        className={cellAreaCls}
+        rows={2}
+        aria-label={ariaLabel}
+        value={draft}
+        maxLength={maxLength}
+        onFocus={() => setFocused(true)}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+      />
+    );
+  }
+  return (
+    <input
+      className={cellInputCls}
+      aria-label={ariaLabel}
+      value={draft}
+      maxLength={maxLength}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+      }}
+    />
+  );
+}
+
+function TableNumCell({
+  value,
+  ariaLabel,
+  onCommit,
+}: {
+  value: number | null;
+  ariaLabel: string;
+  onCommit: (v: number | null) => void;
+}) {
+  const shown = value == null ? "" : String(value);
+  const [draft, setDraft] = useState(shown);
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (!focused) setDraft(shown);
+  }, [shown, focused]);
+  const commit = () => {
+    setFocused(false);
+    const v = numOrNull(draft);
+    if (v !== value) onCommit(v);
+  };
+  return (
+    <input
+      className={cellNumCls}
+      inputMode="decimal"
+      aria-label={ariaLabel}
+      value={draft}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+      }}
+    />
+  );
+}
+
+function TableSelectCell({
+  value,
+  ariaLabel,
+  options,
+  onCommit,
+}: {
+  value: string;
+  ariaLabel: string;
+  options: string[];
+  onCommit: (v: string) => void;
+}) {
+  // A stored value outside the standard options (older free-text entry) is
+  // kept as an extra option so it is never silently dropped.
+  const extra = value !== "" && !options.includes(value) ? [value] : [];
+  return (
+    <select
+      className={cellSelectCls}
+      aria-label={ariaLabel}
+      value={value}
+      onChange={(e) => onCommit(e.target.value)}
+    >
+      <option value="">Not set</option>
+      {[...extra, ...options].map((o) => (
+        <option key={o} value={o}>
+          {o}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+function TaxesTable({ items }: { items: Item[] }) {
+  const queryClient = useQueryClient();
+  const update = useMutation({
+    mutationFn: async (args: { id: number; fields: ItemFields }) =>
+      await api.updateItem(args),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["flipping"] }),
+  });
+  const save = (id: number, fields: ItemFields) => update.mutate({ id, fields });
+  const s = (v: string | null) => v ?? "";
+
+  return (
+    <div className="mb-5">
+      <p className="mb-2 text-sm text-[var(--dim)]">
+        Every field from the Taxes Listings tab, edited right here — changes
+        save when you tap out of a cell. Days Since Listing and Total work
+        themselves out from the other fields. Changing a Bought item's
+        listed price takes its price approval off until you re-approve it,
+        and typing your own eBay or Vinted title or description stops the
+        generated wording overwriting it.
+      </p>
+      <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+        <table className="w-full border-collapse">
+          <thead>
+            <tr className="border-b border-[var(--border)]">
+              <th scope="col" className={`${thCls} sticky left-0 z-10 bg-[var(--surface)]`}>
+                Item
+              </th>
+              <th scope="col" className={thCls}>Manufacturer</th>
+              <th scope="col" className={thCls}>Brand</th>
+              <th scope="col" className={thCls}>Character</th>
+              <th scope="col" className={thCls}>Series</th>
+              <th scope="col" className={thCls}>Year</th>
+              <th scope="col" className={thCls}>Accessories</th>
+              <th scope="col" className={thCls}>Packaging</th>
+              <th scope="col" className={thCls}>Condition</th>
+              <th scope="col" className={thCls}>Condition Notes</th>
+              <th scope="col" className={thCls}>Additional Comments</th>
+              <th scope="col" className={thCls}>eBay Title</th>
+              <th scope="col" className={thCls}>eBay Description</th>
+              <th scope="col" className={thCls}>Vinted Title</th>
+              <th scope="col" className={thCls}>Vinted Description</th>
+              <th scope="col" className={thCls}>Internal description</th>
+              <th scope="col" className={thCls}>Listed Date</th>
+              <th scope="col" className={thCls}>Days Since Listing</th>
+              <th scope="col" className={thCls}>eBay?</th>
+              <th scope="col" className={thCls}>Vinted?</th>
+              <th scope="col" className={thCls}>Listed Price</th>
+              <th scope="col" className={thCls}>Sold?</th>
+              <th scope="col" className={thCls}>Sold Price</th>
+              <th scope="col" className={thCls}>Sold Date</th>
+              <th scope="col" className={thCls}>Shipping Costs</th>
+              <th scope="col" className={thCls}>Protection</th>
+              <th scope="col" className={thCls}>VAT</th>
+              <th scope="col" className={thCls}>Total</th>
+              <th scope="col" className={thCls}>Sold On</th>
+              <th scope="col" className={thCls}>ID approved</th>
+              <th scope="col" className={thCls}>Price approved</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((item) => {
+              const name = displayName(item) || "Unnamed item";
+              // On a Bought item the listed price starts from Josh's price
+              // where he set one, otherwise Muse's suggested price.
+              const listedShown =
+                item.stage === "bought"
+                  ? (item.listedPrice ?? item.joshPrice ?? item.priceMid)
+                  : item.listedPrice;
+              return (
+                <tr
+                  key={item.id}
+                  className={`border-b border-[var(--border)] last:border-0 ${
+                    item.dropped ? "opacity-60" : ""
+                  }`}
+                >
+                  <td
+                    className={`${tdCls} sticky left-0 z-10 min-w-44 bg-[var(--surface)]`}
+                  >
+                    <TableTextCell
+                      value={item.item}
+                      ariaLabel={`Item name for ${name}`}
+                      maxLength={300}
+                      onCommit={(v) => save(item.id, { item: v })}
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.manufacturer)}
+                      ariaLabel={`Manufacturer for ${name}`}
+                      maxLength={200}
+                      onCommit={(v) =>
+                        save(item.id, { manufacturer: v || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.brand)}
+                      ariaLabel={`Brand for ${name}`}
+                      maxLength={200}
+                      onCommit={(v) => save(item.id, { brand: v || null })}
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.character)}
+                      ariaLabel={`Character for ${name}`}
+                      maxLength={200}
+                      onCommit={(v) =>
+                        save(item.id, { character: v || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.series)}
+                      ariaLabel={`Series for ${name}`}
+                      maxLength={300}
+                      onCommit={(v) => save(item.id, { series: v || null })}
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableNumCell
+                      value={item.year}
+                      ariaLabel={`Year for ${name}`}
+                      onCommit={(v) => save(item.id, { year: v })}
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableSelectCell
+                      value={s(item.accessories)}
+                      ariaLabel={`Accessories for ${name}`}
+                      options={ACCESSORIES_OPTIONS}
+                      onCommit={(v) =>
+                        save(item.id, { accessories: v || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableSelectCell
+                      value={s(item.packaging)}
+                      ariaLabel={`Packaging for ${name}`}
+                      options={PACKAGING_OPTIONS}
+                      onCommit={(v) =>
+                        save(item.id, { packaging: v || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableSelectCell
+                      value={s(item.condition)}
+                      ariaLabel={`Condition for ${name}`}
+                      options={CONDITION_OPTIONS}
+                      onCommit={(v) =>
+                        save(item.id, { condition: v || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      area
+                      value={s(item.conditionNotes)}
+                      ariaLabel={`Condition notes for ${name}`}
+                      onCommit={(v) =>
+                        save(item.id, { conditionNotes: v || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      area
+                      value={s(item.additionalComments)}
+                      ariaLabel={`Additional comments for ${name}`}
+                      onCommit={(v) =>
+                        save(item.id, { additionalComments: v || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.ebayTitle)}
+                      ariaLabel={`eBay title for ${name}`}
+                      maxLength={500}
+                      onCommit={(v) =>
+                        save(item.id, {
+                          ebayTitle: v || null,
+                          ebayCopyManual: true,
+                        })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      area
+                      value={s(item.ebayDescription)}
+                      ariaLabel={`eBay description for ${name}`}
+                      onCommit={(v) =>
+                        save(item.id, {
+                          ebayDescription: v || null,
+                          ebayCopyManual: true,
+                        })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.vintedTitle)}
+                      ariaLabel={`Vinted title for ${name}`}
+                      maxLength={500}
+                      onCommit={(v) =>
+                        save(item.id, {
+                          vintedTitle: v || null,
+                          vintedCopyManual: true,
+                        })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      area
+                      value={s(item.vintedDescription)}
+                      ariaLabel={`Vinted description for ${name}`}
+                      onCommit={(v) =>
+                        save(item.id, {
+                          vintedDescription: v || null,
+                          vintedCopyManual: true,
+                        })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      area
+                      value={s(item.description)}
+                      ariaLabel={`Internal description for ${name}`}
+                      onCommit={(v) =>
+                        save(item.id, { description: v || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.listedDate)}
+                      ariaLabel={`Listed date for ${name}`}
+                      maxLength={10}
+                      onCommit={(v) =>
+                        save(item.id, { listedDate: v || null })
+                      }
+                    />
+                  </td>
+                  <td className={`${tdCls} px-2`}>
+                    <span className="font-mono text-sm text-[var(--dim)]">
+                      {item.daysSinceListing == null
+                        ? "—"
+                        : item.daysSinceListing}
+                    </span>
+                  </td>
+                  <td className={`${tdCls} px-2`}>
+                    <input
+                      type="checkbox"
+                      className="h-5 w-5"
+                      aria-label={`On eBay for ${name}`}
+                      checked={item.onEbay}
+                      onChange={(e) =>
+                        save(item.id, { onEbay: e.target.checked })
+                      }
+                    />
+                  </td>
+                  <td className={`${tdCls} px-2`}>
+                    <input
+                      type="checkbox"
+                      className="h-5 w-5"
+                      aria-label={`On Vinted for ${name}`}
+                      checked={item.onVinted}
+                      onChange={(e) =>
+                        save(item.id, { onVinted: e.target.checked })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableNumCell
+                      value={listedShown}
+                      ariaLabel={`Listed price for ${name}`}
+                      onCommit={(v) => save(item.id, { listedPrice: v })}
+                    />
+                  </td>
+                  <td className={`${tdCls} px-2`}>
+                    <input
+                      type="checkbox"
+                      className="h-5 w-5"
+                      aria-label={`Sold for ${name}`}
+                      checked={item.sold}
+                      onChange={(e) =>
+                        save(item.id, { sold: e.target.checked })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableNumCell
+                      value={item.soldPrice}
+                      ariaLabel={`Sold price for ${name}`}
+                      onCommit={(v) => save(item.id, { soldPrice: v })}
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.soldDate)}
+                      ariaLabel={`Sold date for ${name}`}
+                      maxLength={10}
+                      onCommit={(v) =>
+                        save(item.id, { soldDate: v || null })
+                      }
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableNumCell
+                      value={item.shippingCosts}
+                      ariaLabel={`Shipping costs for ${name}`}
+                      onCommit={(v) => save(item.id, { shippingCosts: v })}
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableNumCell
+                      value={item.protection}
+                      ariaLabel={`Protection for ${name}`}
+                      onCommit={(v) => save(item.id, { protection: v })}
+                    />
+                  </td>
+                  <td className={tdCls}>
+                    <TableNumCell
+                      value={item.vat}
+                      ariaLabel={`VAT for ${name}`}
+                      onCommit={(v) => save(item.id, { vat: v })}
+                    />
+                  </td>
+                  <td className={`${tdCls} px-2`}>
+                    <span className="font-mono text-sm text-[var(--text)]">
+                      {gbp(item.total)}
+                    </span>
+                  </td>
+                  <td className={tdCls}>
+                    <TableTextCell
+                      value={s(item.soldOn)}
+                      ariaLabel={`Sold on for ${name}`}
+                      maxLength={120}
+                      onCommit={(v) => save(item.id, { soldOn: v || null })}
+                    />
+                  </td>
+                  <td className={`${tdCls} px-2`}>
+                    <button
+                      type="button"
+                      className={btnCls}
+                      aria-label={`${item.idApproved ? "Unapprove identification" : "Approve identification"} for ${name}`}
+                      onClick={() =>
+                        save(item.id, { idApproved: !item.idApproved })
+                      }
+                    >
+                      {item.idApproved ? "ID ✓" : "ID —"}
+                    </button>
+                  </td>
+                  <td className={`${tdCls} px-2`}>
+                    <button
+                      type="button"
+                      className={btnCls}
+                      aria-label={`${item.priceApproved ? "Unapprove price" : "Approve price"} for ${name}`}
+                      onClick={() =>
+                        save(item.id, { priceApproved: !item.priceApproved })
+                      }
+                    >
+                      {item.priceApproved ? "Price ✓" : "Price —"}
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+            {items.length === 0 && (
+              <tr>
+                <td
+                  colSpan={31}
+                  className="px-3 py-6 text-center text-sm text-[var(--dim)]"
+                >
+                  No items in this tab yet.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
 
 export function App() {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Stage>("bought");
+  const [view, setView] = useState<"cards" | "spreadsheet">("cards");
   const [editing, setEditing] = useState<Item | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [showAddBundle, setShowAddBundle] = useState(false);
@@ -2021,7 +2561,9 @@ export function App() {
   return (
     <div className="min-h-screen bg-[var(--bg)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
-      <main className="mx-auto max-w-3xl px-4 pb-10">
+      <main
+        className={`mx-auto px-4 pb-10 ${view === "spreadsheet" ? "max-w-none" : "max-w-3xl"}`}
+      >
         <div className="flex gap-2 overflow-x-auto py-3" role="tablist" aria-label="Flipping stages">
           {STAGES.map((s) => (
             <button
@@ -2062,6 +2604,36 @@ export function App() {
               <button type="button" className={btnPrimaryCls} onClick={() => setShowAddBundle((v) => !v)}>
                 Add bundle
               </button>
+              <div
+                className="flex overflow-hidden rounded-lg border border-[var(--border)]"
+                role="group"
+                aria-label="Item view"
+              >
+                <button
+                  type="button"
+                  aria-pressed={view === "cards"}
+                  className={`px-3 py-2 text-sm font-medium ${
+                    view === "cards"
+                      ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                      : "bg-[var(--surface)] text-[var(--text)]"
+                  }`}
+                  onClick={() => setView("cards")}
+                >
+                  Cards
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={view === "spreadsheet"}
+                  className={`px-3 py-2 text-sm font-medium ${
+                    view === "spreadsheet"
+                      ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                      : "bg-[var(--surface)] text-[var(--text)]"
+                  }`}
+                  onClick={() => setView("spreadsheet")}
+                >
+                  Spreadsheet
+                </button>
+              </div>
               {unapprovedIds.length > 0 && (
                 <button
                   type="button"
@@ -2155,7 +2727,11 @@ export function App() {
               </p>
             )}
 
-            {tabBundles.map((b) => (
+            {view === "spreadsheet" ? (
+              <TaxesTable items={tabItems} />
+            ) : (
+              <>
+                {tabBundles.map((b) => (
               <BundleSection
                 key={b.id}
                 bundle={b}
@@ -2185,8 +2761,10 @@ export function App() {
                 onEdit={setEditing}
               />
             )}
+              </>
+            )}
 
-            {tabItems.length === 0 && tabBundles.length === 0 && (
+            {view === "cards" && tabItems.length === 0 && tabBundles.length === 0 && (
               <p className="py-6 text-center text-sm text-[var(--dim)]">
                 Nothing in {STAGES.find((s) => s.key === tab)?.label} yet. Add a
                 bundle above to get started — nothing you enter is mandatory, so
