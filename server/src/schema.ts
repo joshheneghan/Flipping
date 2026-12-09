@@ -24,7 +24,7 @@ export const bundles = sqliteTable("bundles", {
   source: text("source").notNull().default(""),
   sourceUrl: text("source_url"),
   stage: text("stage", {
-    enum: ["prospects", "potential", "bought", "sold"],
+    enum: ["prospects", "potential", "bought", "uploaded", "sold"],
   })
     .notNull()
     .default("prospects"),
@@ -94,7 +94,7 @@ export const items = sqliteTable("items", {
   payoutDate: text("payout_date"), // YYYY-MM-DD the money was received
   // Identification / pricing workflow
   stage: text("stage", {
-    enum: ["prospects", "potential", "bought", "sold"],
+    enum: ["prospects", "potential", "bought", "uploaded", "sold"],
   })
     .notNull()
     .default("prospects"),
@@ -182,6 +182,97 @@ export const photos = sqliteTable("photos", {
     .$defaultFn(() => new Date()),
 });
 
+// Snapshot of the Taxes spreadsheet's Listings tab, exactly as last read by
+// the sheet sync: one row per non-blank spreadsheet row, in sheet order,
+// holding the cell values as displayed text. This is what lets Josh SEE
+// what's on his spreadsheet inside the app — including rows that were never
+// app items. `itemRef` links a sheet row to the app item the sync matched
+// it to (null when the row isn't in the app). The snapshot is replaced
+// wholesale on each successful sync; nothing here is ever written back to
+// the spreadsheet.
+export const taxesSheetRows = sqliteTable("taxes_sheet_rows", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  row: integer("row").notNull(), // the Listings tab row number (2 = first item)
+  itemRef: text("item_ref"), // FLIP- ref of the matched app item, if any
+  item: text("item"),
+  manufacturer: text("manufacturer"),
+  brand: text("brand"),
+  character: text("character"),
+  series: text("series"),
+  year: text("year"),
+  accessories: text("accessories"),
+  packaging: text("packaging"),
+  condition: text("condition"),
+  conditionNotes: text("condition_notes"),
+  additionalComments: text("additional_comments"),
+  ebayTitle: text("ebay_title"),
+  ebayDescription: text("ebay_description"),
+  vintedTitle: text("vinted_title"),
+  vintedDescription: text("vinted_description"),
+  description: text("description"),
+  listedDate: text("listed_date"),
+  daysSinceListing: text("days_since_listing"),
+  onEbay: text("on_ebay"),
+  onVinted: text("on_vinted"),
+  listedPrice: text("listed_price"),
+  sold: text("sold"),
+  soldPrice: text("sold_price"),
+  soldDate: text("sold_date"),
+  shippingCosts: text("shipping_costs"),
+  protection: text("protection"),
+  vat: text("vat"),
+  total: text("total"),
+  soldOn: text("sold_on"),
+  syncedAt: integer("synced_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// App-level settings Josh enters in the app itself (currently the eBay
+// sync backend URL and its API key). Values live server-side only: the
+// API key is never sent back to the client — actions report only whether
+// one is saved.
+export const appSettings = sqliteTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: text("value"),
+});
+
+// One proposed change from the read-only eBay sync: something eBay shows
+// (a live/ended offer, a sold order line) matched to an app item, waiting
+// for Josh's approval. Nothing here changes an item until he approves
+// the proposal; dismissed proposals are kept so the same eBay state
+// isn't proposed again on the next check. `changes` is a JSON object of
+// the exact field values approving would apply (sold price/date, listed
+// price), computed when the proposal was made so approval applies what
+// Josh saw. `matchBasis` records WHY the pair was matched (a shared
+// eBay listing ID, the item's FLIP- ref as the listing SKU, or title +
+// price agreement) — a title on its own never matches.
+export const ebayProposals = sqliteTable("ebay_proposals", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", {
+    enum: ["offer_live", "offer_ended", "order_sold"],
+  }).notNull(),
+  itemId: integer("item_id"),
+  itemRef: text("item_ref"),
+  ebayListingId: text("ebay_listing_id"),
+  ebayOrderId: text("ebay_order_id"),
+  ebayTitle: text("ebay_title"),
+  ebayPrice: real("ebay_price"),
+  ebaySku: text("ebay_sku"),
+  matchBasis: text("match_basis", {
+    enum: ["listing_id", "sku", "title_price", "title_live"],
+  })
+    .notNull()
+    .default("title_price"),
+  detail: text("detail").notNull().default(""),
+  changes: text("changes"),
+  status: text("status", { enum: ["pending", "applied", "dismissed"] })
+    .notNull()
+    .default("pending"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  decidedAt: integer("decided_at", { mode: "timestamp_ms" }),
+});
+
 // Append-only audit trail for one item: every approval, unapproval,
 // correction, recheck, stage move, draft-queue transition, draft upload,
 // sale and merge, recorded when it happens. Muse's original identification
@@ -207,7 +298,11 @@ export const itemEvents = sqliteTable("item_events", {
       "draft_queued",
       "draft_unqueued",
       "draft_uploaded",
+      "image_checked",
       "sold_recorded",
+      "taxes_synced",
+      "written_to_spreadsheet",
+      "ebay_synced",
     ],
   }).notNull(),
   detail: text("detail").notNull().default(""),

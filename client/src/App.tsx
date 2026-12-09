@@ -1,4 +1,4 @@
-// Flipping Management App — Prospects / Potential / Bought / Sold pipeline.
+// Flipping Management App — Prospects / Potential / Bought / Uploaded / Sold pipeline.
 //
 // Every figure is its own item row (duplicates and versions included).
 // Identification and price are approved separately; batch approval is an
@@ -18,12 +18,14 @@ type Item = Data["items"][number];
 type Bundle = Data["bundles"][number];
 type Listing = Data["listings"][number];
 type Photo = Data["photos"][number];
-type Stage = "prospects" | "potential" | "bought" | "sold";
+type SheetRow = ApiResponse<typeof api, "listTaxesSheetRows">["rows"][number];
+type Stage = "prospects" | "potential" | "bought" | "uploaded" | "sold";
 
 const STAGES: { key: Stage; label: string }[] = [
   { key: "prospects", label: "Prospects" },
   { key: "potential", label: "Potential" },
   { key: "bought", label: "Bought" },
+  { key: "uploaded", label: "Uploaded" },
   { key: "sold", label: "Sold" },
 ];
 
@@ -96,6 +98,10 @@ const EVENT_LABELS: Record<string, string> = {
   draft_unqueued: "Out of the draft queue",
   draft_uploaded: "Drafts uploaded",
   sold_recorded: "Sold",
+  taxes_synced: "Found on the Taxes spreadsheet",
+  written_to_spreadsheet: "Written to spreadsheet",
+  image_checked: "Checked from photos",
+  ebay_synced: "eBay sync",
 };
 
 function fmtWhen(iso: string): string {
@@ -385,7 +391,7 @@ function ItemEditor({
     // On a Bought item the listed price starts from Josh's price where he
     // set one, otherwise Muse's suggested (median) price.
     listedPrice: n(
-      item.stage === "bought"
+      item.stage === "bought" || item.stage === "uploaded"
         ? (item.listedPrice ?? item.joshPrice ?? item.priceMid)
         : item.listedPrice,
     ),
@@ -627,7 +633,7 @@ function ItemEditor({
           <AreaField label="Additional Comments (optional — your notes, e.g. missing an item)" value={f.additionalComments} onChange={set("additionalComments")} />
         </div>
 
-        {f.stage === "bought" ? (
+        {f.stage === "bought" || f.stage === "uploaded" ? (
           <>
             <h3 className="mt-5 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
               Listed price
@@ -782,7 +788,7 @@ function ItemEditor({
             </select>
           </div>
           <TextField label="Listed date (YYYY-MM-DD)" value={f.listedDate} onChange={set("listedDate")} maxLength={10} />
-          {f.stage !== "bought" && (
+          {f.stage !== "bought" && f.stage !== "uploaded" && (
             <TextField label="Listed price (£)" value={f.listedPrice} onChange={set("listedPrice")} />
           )}
           <label className="flex items-center gap-2 text-sm text-[var(--text)]">
@@ -793,20 +799,35 @@ function ItemEditor({
             <input type="checkbox" className="h-5 w-5" checked={onVinted} onChange={(e) => setOnVinted(e.target.checked)} />
             Listed on Vinted
           </label>
-          <TextField label="eBay title" value={f.ebayTitle} onChange={(v) => { set("ebayTitle")(v); setEbayManual(true); }} maxLength={500} />
-          <TextField label="Vinted title" value={f.vintedTitle} onChange={(v) => { set("vintedTitle")(v); setVintedManual(true); }} maxLength={500} />
-          <label className="flex items-center gap-2 text-sm text-[var(--text)]">
-            <input type="checkbox" className="h-5 w-5" checked={ebayManual} onChange={(e) => setEbayManual(e.target.checked)} />
-            My own eBay wording — don't auto-fill
-          </label>
-          <label className="flex items-center gap-2 text-sm text-[var(--text)]">
-            <input type="checkbox" className="h-5 w-5" checked={vintedManual} onChange={(e) => setVintedManual(e.target.checked)} />
-            My own Vinted wording — don't auto-fill
-          </label>
+          {item.taxesRow == null ? (
+            <p className="text-sm text-[var(--dim)] sm:col-span-2">
+              eBay and Vinted titles and descriptions come from the Taxes
+              spreadsheet — they're generated there when this item is
+              written to it, and pulled back here afterwards. Until then
+              this item has none in the app.
+            </p>
+          ) : (
+            <>
+              <TextField label="eBay title" value={f.ebayTitle} onChange={(v) => { set("ebayTitle")(v); setEbayManual(true); }} maxLength={500} />
+              <TextField label="Vinted title" value={f.vintedTitle} onChange={(v) => { set("vintedTitle")(v); setVintedManual(true); }} maxLength={500} />
+              <label className="flex items-center gap-2 text-sm text-[var(--text)]">
+                <input type="checkbox" className="h-5 w-5" checked={ebayManual} onChange={(e) => setEbayManual(e.target.checked)} />
+                My own eBay wording — don't auto-fill
+              </label>
+              <label className="flex items-center gap-2 text-sm text-[var(--text)]">
+                <input type="checkbox" className="h-5 w-5" checked={vintedManual} onChange={(e) => setVintedManual(e.target.checked)} />
+                My own Vinted wording — don't auto-fill
+              </label>
+            </>
+          )}
         </div>
         <div className="mt-3 grid grid-cols-1 gap-3">
-          <AreaField label="eBay description" value={f.ebayDescription} onChange={(v) => { set("ebayDescription")(v); setEbayManual(true); }} />
-          <AreaField label="Vinted description" value={f.vintedDescription} onChange={(v) => { set("vintedDescription")(v); setVintedManual(true); }} />
+          {item.taxesRow != null && (
+            <>
+              <AreaField label="eBay description" value={f.ebayDescription} onChange={(v) => { set("ebayDescription")(v); setEbayManual(true); }} />
+              <AreaField label="Vinted description" value={f.vintedDescription} onChange={(v) => { set("vintedDescription")(v); setVintedManual(true); }} />
+            </>
+          )}
           <AreaField label="Internal description (your own notes — never shown on eBay or Vinted)" value={f.description} onChange={set("description")} />
         </div>
 
@@ -835,10 +856,15 @@ function ItemEditor({
         <p className="mt-1 text-sm text-[var(--dim)]">
           Where this item lives outside the app. The Taxes row is the row
           number on the Taxes spreadsheet's Listings tab; the listing IDs
-          link it to its eBay and Vinted listings once they exist. Nothing
-          here is written out automatically yet — these are the links the
-          Taxes and sold syncs will use.
+          link it to its eBay and Vinted listings once they exist. A Bought
+          item is written to the spreadsheet only when you press the button
+          below — and only once its ID and price are both approved.
         </p>
+        {(item.stage === "bought" || item.stage === "uploaded") && (
+          <div className="mt-2">
+            <WriteToSpreadsheetButton item={item} />
+          </div>
+        )}
         <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <TextField label="Taxes spreadsheet row" value={f.taxesRow} onChange={set("taxesRow")} />
           <TextField label="Money received date (YYYY-MM-DD)" value={f.payoutDate} onChange={set("payoutDate")} maxLength={10} />
@@ -846,7 +872,7 @@ function ItemEditor({
           <TextField label="Vinted listing ID" value={f.vintedListingId} onChange={set("vintedListingId")} maxLength={64} />
         </div>
         <p className="mt-2 text-sm text-[var(--dim)]">
-          Last synced to the Taxes spreadsheet:{" "}
+          Last confirmed on the Taxes spreadsheet:{" "}
           {item.taxesSyncedAt ? fmtWhen(item.taxesSyncedAt) : "not yet"} ·
           Sale last synced:{" "}
           {item.soldSyncedAt ? fmtWhen(item.soldSyncedAt) : "not yet"}
@@ -906,6 +932,128 @@ function ItemEditor({
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Write to spreadsheet — Josh's write rules (9 Dec 2026): a Bought item is
+// written to the Taxes spreadsheet only once he has approved BOTH the ID
+// and the price (and the manufacturer/brand from the identification are
+// filled in), and only when he presses this button — nothing is written
+// automatically, and an item already on the sheet is never written twice.
+// After the write, the sheet's own generated eBay/Vinted titles and
+// descriptions are pulled back onto the item, ready for the draft upload.
+// ---------------------------------------------------------------------------
+
+function WriteToSpreadsheetButton({
+  item,
+  compact = false,
+}: {
+  item: Item;
+  compact?: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const [confirming, setConfirming] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const write = useMutation({
+    mutationFn: async () =>
+      await api.writeItemToSpreadsheet({ itemId: item.id }),
+    onSuccess: (res) => {
+      setConfirming(false);
+      if (res.ok) {
+        setFailed(null);
+        setResult(
+          res.ebayTitle
+            ? `Written to spreadsheet row ${res.taxesRow} — the sheet's eBay and Vinted titles and descriptions are now on this item, ready for the eBay and Vinted draft upload.`
+            : `Written to spreadsheet row ${res.taxesRow}. The sheet's titles and descriptions hadn't come back yet — they'll show here after the next spreadsheet update.`,
+        );
+        queryClient.invalidateQueries({ queryKey: ["flipping"] });
+        queryClient.invalidateQueries({ queryKey: ["taxesSheetRows"] });
+      } else {
+        setResult(null);
+        setFailed(res.error ?? "Couldn't write to the spreadsheet.");
+      }
+    },
+    onError: (error) => {
+      setConfirming(false);
+      setFailed(
+        error instanceof Error && error.message.trim() !== ""
+          ? `Couldn't write to the spreadsheet. ${error.message}`
+          : "Couldn't write to the spreadsheet — try again in a moment.",
+      );
+    },
+  });
+  const name = displayName(item) || "Unnamed item";
+  if (item.taxesRow != null) {
+    return (
+      <span className="text-sm text-[var(--dim)]">
+        On the spreadsheet · row{" "}
+        <span className="font-mono text-[var(--text)]">{item.taxesRow}</span>
+      </span>
+    );
+  }
+  const blockers: string[] = [];
+  if (!item.idApproved) blockers.push("ID approved");
+  if (!item.priceApproved) blockers.push("price approved");
+  if (!item.manufacturer?.trim() || !item.brand?.trim()) {
+    blockers.push("manufacturer + brand filled in");
+  }
+  if (blockers.length > 0) {
+    return (
+      <div className={compact ? "" : "flex flex-col gap-1"}>
+        <button
+          type="button"
+          className={btnCls}
+          disabled
+          aria-label={`Write ${name} to spreadsheet (not ready)`}
+        >
+          Write to spreadsheet
+        </button>
+        <span className="text-xs text-[var(--dim)]">
+          Needs: {blockers.join(" · ")}
+        </span>
+      </div>
+    );
+  }
+  return (
+    <div className={compact ? "" : "flex flex-col gap-1"}>
+      {confirming ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-sm font-medium text-[var(--text)]">
+            Write this item to the Taxes spreadsheet?
+          </span>
+          <button
+            type="button"
+            className={btnPrimaryCls}
+            disabled={write.isPending}
+            onClick={() => write.mutate()}
+            aria-label={`Confirm write ${name} to spreadsheet`}
+          >
+            {write.isPending ? "Writing…" : "Write it"}
+          </button>
+          <button
+            type="button"
+            className={btnCls}
+            onClick={() => setConfirming(false)}
+            aria-label="Cancel write to spreadsheet"
+          >
+            Cancel
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className={btnPrimaryCls}
+          onClick={() => setConfirming(true)}
+          aria-label={`Write ${name} to spreadsheet`}
+        >
+          Write to spreadsheet
+        </button>
+      )}
+      {result && <p className="text-xs text-[var(--accent)]">{result}</p>}
+      {failed && <p className="text-xs text-[var(--bad)]">{failed}</p>}
     </div>
   );
 }
@@ -977,7 +1125,7 @@ function ItemCard({
       ? { key: "potential", label: "Potential" }
       : item.stage === "potential"
         ? { key: "bought", label: "Bought" }
-        : item.stage === "bought"
+        : item.stage === "uploaded"
           ? { key: "sold", label: "Sold" }
           : null;
   // Bought "what's left to do" checklist. The draft-upload gate is: ID
@@ -999,6 +1147,10 @@ function ItemCard({
           { label: "Photos uploaded", done: photos.length > 0 },
           { label: "Condition filled in", done: conditionSet },
           { label: "Packaging filled in", done: packagingSet },
+          {
+            label: "Written to the Taxes spreadsheet",
+            done: item.taxesRow != null,
+          },
           {
             label: "Queued for Muse draft upload",
             done: item.draftState !== "not_sent" || draftDone,
@@ -1059,7 +1211,7 @@ function ItemCard({
               <Chip tone="dim">Combined item</Chip>
             )}
             {listingTitle && <Chip tone="dim">In listing: {listingTitle}</Chip>}
-            {item.stage === "bought" && item.listedState === "live" && (
+            {(item.stage === "bought" || item.stage === "uploaded") && item.listedState === "live" && (
               <Chip tone="ok">Live</Chip>
             )}
             {item.stage === "bought" &&
@@ -1076,7 +1228,7 @@ function ItemCard({
             {item.stage === "bought" && item.listedState === "unlisted" && (
               <Chip tone="dim">Not listed</Chip>
             )}
-            {item.stage === "bought" && item.listedState === "ended" && (
+            {(item.stage === "bought" || item.stage === "uploaded") && item.listedState === "ended" && (
               <Chip tone="bad">Ended</Chip>
             )}
           </div>
@@ -1087,7 +1239,7 @@ function ItemCard({
             {item.confidence && `confidence: ${item.confidence}`}
             {!item.series && "Series not set"}
           </p>
-          {item.stage === "bought" ? (
+          {item.stage === "bought" || item.stage === "uploaded" ? (
             <div className="mt-1 flex flex-wrap items-center gap-2">
               <label
                 className="text-sm text-[var(--dim)]"
@@ -1267,8 +1419,9 @@ function ItemCard({
               </button>
             )}
           </div>
-          {item.stage === "bought" && !item.dropped && (
+          {(item.stage === "bought" || item.stage === "uploaded") && !item.dropped && (
             <div className="mt-3 rounded-lg border border-[var(--border)] p-3">
+              {prepSteps.length > 0 && (
               <ol className="flex flex-col gap-0.5">
                 {prepSteps.map((s) => (
                   <li key={s.label} className="text-sm text-[var(--dim)]">
@@ -1279,6 +1432,10 @@ function ItemCard({
                   </li>
                 ))}
               </ol>
+              )}
+              <div className="mt-2">
+                <WriteToSpreadsheetButton item={item} />
+              </div>
               <div className="mt-2 flex flex-wrap gap-1.5">
                 {(item.listedState === "draft" ||
                   item.draftState === "draft_uploaded") && (
@@ -1771,7 +1928,7 @@ function BundleSection({
                 type="button"
                 className={btnCls}
                 onClick={() => {
-                  const order: Stage[] = ["prospects", "potential", "bought", "sold"];
+                  const order: Stage[] = ["prospects", "potential", "bought", "uploaded", "sold"];
                   const next = order[order.indexOf(bundle.stage) + 1];
                   if (next) moveBundle.mutate(next);
                 }}
@@ -1781,7 +1938,9 @@ function BundleSection({
                   ? "Potential"
                   : bundle.stage === "potential"
                     ? "Bought"
-                    : "Sold"}
+                    : bundle.stage === "bought"
+                      ? "Uploaded"
+                      : "Sold"}
               </button>
             )}
             <button type="button" className={btnCls} onClick={() => setConfirmDelete(true)}>
@@ -2060,6 +2219,89 @@ function AddBundleForm({ stage, onDone }: { stage: Stage; onDone: () => void }) 
 }
 
 // ---------------------------------------------------------------------------
+// Add a single item with NO bundle — for one-off prospects and purchases
+// that didn't come as part of a lot. The item lands ungrouped in the
+// current tab; everything else about it is filled in via Edit, same as
+// any bundle item.
+// ---------------------------------------------------------------------------
+
+function AddLooseItemForm({
+  stage,
+  onDone,
+}: {
+  stage: Stage;
+  onDone: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [name, setName] = useState("");
+  const [nameError, setNameError] = useState<string | null>(null);
+  const add = useMutation({
+    mutationFn: async () =>
+      await api.addItem({ bundleId: null, item: name.trim(), stage }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["flipping"] });
+      onDone();
+    },
+  });
+  const submit = () => {
+    if (!name.trim()) {
+      setNameError(
+        "Give the item a name first — you can change it later in Edit.",
+      );
+      return;
+    }
+    setNameError(null);
+    add.mutate();
+  };
+  return (
+    <div className="mb-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+      <p className="mb-2 text-sm text-[var(--dim)]">
+        Adds one item straight into{" "}
+        {STAGES.find((s) => s.key === stage)?.label}, with no bundle — for
+        single purchases and one-off prospects. Fill in its details
+        afterwards with Edit, exactly like a bundle item.
+      </p>
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <div className="flex-1">
+          <label className={labelCls} htmlFor="ni-name">
+            Item name
+          </label>
+          <input
+            id="ni-name"
+            {...FIELDS.addItem.item}
+            className={inputCls}
+            placeholder="e.g. Optimus Prime"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") submit();
+            }}
+          />
+          {nameError && (
+            <p className="mt-1 text-sm text-[var(--bad)]">{nameError}</p>
+          )}
+        </div>
+        <div className="flex items-end gap-2">
+          <button
+            type="button"
+            className={btnPrimaryCls}
+            disabled={add.isPending}
+            onClick={submit}
+          >
+            {add.isPending
+              ? "Adding…"
+              : `Add item to ${STAGES.find((s) => s.key === stage)?.label}`}
+          </button>
+          <button type="button" className={btnCls} onClick={onDone}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Taxes spreadsheet view — every Taxes Listings field for the items in the
 // current tab, one row per item, edited inline in the cell. Cells save when
 // you tap/click out of them (or press Enter); dropdowns and checkboxes save
@@ -2072,6 +2314,29 @@ function AddBundleForm({ stage, onDone }: { stage: Stage; onDone: () => void }) 
 // the effective price (listed, else Josh's, else suggested) and saving a
 // different figure writes it as the listed price — the server then takes
 // the price approval off until it is re-approved, same as everywhere else.
+//
+// The view is split in two. "Already on spreadsheet" is a mirror of the
+// Taxes Listings tab itself — the sheet's own values, including rows
+// that were never app items — split by tab on the stock rule (sold →
+// Sold, listed but not sold → Uploaded, everything else → Bought) so
+// Josh can see what's on his spreadsheet without opening it. "To be
+// uploaded to spreadsheet" is this tab's app items with no Listings row
+// recorded yet, in the editable table. The "Update from the Taxes
+// spreadsheet" button reads the whole Listings tab, replaces the mirror
+// with what it read, and records the row each matched app item sits on
+// (which is what moves items out of the "to be uploaded" section); it
+// also pulls each linked item's listing/sale details and the
+// sheet-generated eBay/Vinted titles and descriptions back into the
+// item, and restores the link of any item that was imported from a
+// sheet row (an item is on the spreadsheet or not — never both). The
+// update only reads the sheet; writing is separate and deliberate — a
+// Bought item with ID + price approved gets a "Write to spreadsheet"
+// button (card, editor and the table's Spreadsheet column) that writes
+// its one row (its own columns only — the sheet generates the titles
+// and descriptions) and pulls the sheet-generated copy back. Both
+// tables scroll inside their own frame — sideways to the rest of the
+// fields and down through the rows — with the column headers frozen
+// at the top of the frame and the first column pinned at the left.
 // ---------------------------------------------------------------------------
 
 type ItemFields = Parameters<typeof api.updateItem>[0]["fields"];
@@ -2084,6 +2349,17 @@ const cellSelectCls =
   "w-full min-w-32 rounded-md border border-transparent bg-transparent px-1 py-1.5 text-sm text-[var(--text)] hover:border-[var(--border)] focus:border-[var(--accent)] focus:bg-[var(--surface)] focus:outline-none";
 const thCls =
   "whitespace-nowrap px-2 py-2 text-left text-xs font-semibold text-[var(--dim)]";
+// Header cells in the spreadsheet tables: frozen to the top of the
+// table's own scroll frame, so the column names stay visible however
+// far down the table is scrolled. The corner cell (first column) is
+// frozen both ways and sits above everything else.
+const thHeadCls = `${thCls} sticky top-0 z-20 bg-[var(--surface)]`;
+const thCornerCls = `${thCls} sticky left-0 top-0 z-30 bg-[var(--surface)]`;
+// The frame both spreadsheet tables scroll inside: sideways to the
+// rest of the fields and down through the rows, with the scrollbar
+// always in view at the frame's edge (see .sheet-scroll in theme.css).
+const sheetFrameCls =
+  "sheet-scroll overflow-auto max-h-[70vh] rounded-xl border border-[var(--border)] bg-[var(--surface)]";
 const tdCls = "px-1 py-1 align-top";
 
 function TableTextCell({
@@ -2205,7 +2481,355 @@ function TableSelectCell({
   );
 }
 
-function TaxesTable({ items }: { items: Item[] }) {
+// The editable Taxes-field cells for one app item — Item through Sold
+// On, in Listings-tab column order. Shared by the "to be uploaded" table
+// (TaxesTable adds its approval / sync columns after these) and the
+// spreadsheet mirror: a mirror row linked to an app item is edited
+// through the item, so the changes can be pushed back to the sheet with
+// "Update to spreadsheet". Days Since Listing and Total are worked out
+// from the other fields, so they stay read-only here just as they are
+// formulas on the sheet. `stickyFirst` pins the Item cell to the left —
+// the mirror table already pins its own Row column, so it passes false.
+// The four listing-copy cells (eBay/Vinted titles and descriptions) are
+// only editable once the item is on the spreadsheet: before that they
+// stay blank, because the sheet's formulas generate that copy when the
+// item is written and the write pulls it back onto the item.
+function ItemSheetCells({
+  item,
+  save,
+  stickyFirst = true,
+}: {
+  item: Item;
+  save: (id: number, fields: ItemFields) => void;
+  stickyFirst?: boolean;
+}) {
+  const name = displayName(item) || "Unnamed item";
+  const s = (v: string | null) => v ?? "";
+  // Not on the spreadsheet yet: no listing copy in the app — the sheet
+  // generates the titles and descriptions when this item is written.
+  const awaitingSheet = item.taxesRow == null;
+  const sheetCopyCell = (
+    <span className="px-1 text-sm whitespace-nowrap text-[var(--dim)]">
+      From the spreadsheet
+    </span>
+  );
+  // On a Bought item the listed price starts from Josh's price where he
+  // set one, otherwise Muse's suggested price.
+  const listedShown =
+    item.stage === "bought" || item.stage === "uploaded"
+      ? (item.listedPrice ?? item.joshPrice ?? item.priceMid)
+      : item.listedPrice;
+  return (
+    <>
+      <td
+        className={
+          stickyFirst
+            ? `${tdCls} sticky left-0 z-10 min-w-44 bg-[var(--surface)]`
+            : `${tdCls} min-w-44`
+        }
+      >
+        <TableTextCell
+          value={item.item}
+          ariaLabel={`Item name for ${name}`}
+          maxLength={300}
+          onCommit={(v) => save(item.id, { item: v })}
+        />
+        {item.ref && (
+          <div className="px-1 font-mono text-[10px] text-[var(--dim)]">
+            {item.ref}
+          </div>
+        )}
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          value={s(item.manufacturer)}
+          ariaLabel={`Manufacturer for ${name}`}
+          maxLength={200}
+          onCommit={(v) =>
+            save(item.id, { manufacturer: v || null })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          value={s(item.brand)}
+          ariaLabel={`Brand for ${name}`}
+          maxLength={200}
+          onCommit={(v) => save(item.id, { brand: v || null })}
+        />
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          value={s(item.character)}
+          ariaLabel={`Character for ${name}`}
+          maxLength={200}
+          onCommit={(v) =>
+            save(item.id, { character: v || null })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          value={s(item.series)}
+          ariaLabel={`Series for ${name}`}
+          maxLength={300}
+          onCommit={(v) => save(item.id, { series: v || null })}
+        />
+      </td>
+      <td className={tdCls}>
+        <TableNumCell
+          value={item.year}
+          ariaLabel={`Year for ${name}`}
+          onCommit={(v) => save(item.id, { year: v })}
+        />
+      </td>
+      <td className={tdCls}>
+        <TableSelectCell
+          value={s(item.accessories)}
+          ariaLabel={`Accessories for ${name}`}
+          options={ACCESSORIES_OPTIONS}
+          onCommit={(v) =>
+            save(item.id, { accessories: v || null })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        <TableSelectCell
+          value={s(item.packaging)}
+          ariaLabel={`Packaging for ${name}`}
+          options={PACKAGING_OPTIONS}
+          onCommit={(v) =>
+            save(item.id, { packaging: v || null })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        <TableSelectCell
+          value={s(item.condition)}
+          ariaLabel={`Condition for ${name}`}
+          options={CONDITION_OPTIONS}
+          onCommit={(v) =>
+            save(item.id, { condition: v || null })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          area
+          value={s(item.conditionNotes)}
+          ariaLabel={`Condition notes for ${name}`}
+          onCommit={(v) =>
+            save(item.id, { conditionNotes: v || null })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          area
+          value={s(item.additionalComments)}
+          ariaLabel={`Additional comments for ${name}`}
+          onCommit={(v) =>
+            save(item.id, { additionalComments: v || null })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        {awaitingSheet ? (
+          sheetCopyCell
+        ) : (
+          <TableTextCell
+            value={s(item.ebayTitle)}
+            ariaLabel={`eBay title for ${name}`}
+            maxLength={500}
+            onCommit={(v) =>
+              save(item.id, {
+                ebayTitle: v || null,
+                ebayCopyManual: true,
+              })
+            }
+          />
+        )}
+      </td>
+      <td className={tdCls}>
+        {awaitingSheet ? (
+          sheetCopyCell
+        ) : (
+          <TableTextCell
+            area
+            value={s(item.ebayDescription)}
+            ariaLabel={`eBay description for ${name}`}
+            onCommit={(v) =>
+              save(item.id, {
+                ebayDescription: v || null,
+                ebayCopyManual: true,
+              })
+            }
+          />
+        )}
+      </td>
+      <td className={tdCls}>
+        {awaitingSheet ? (
+          sheetCopyCell
+        ) : (
+          <TableTextCell
+            value={s(item.vintedTitle)}
+            ariaLabel={`Vinted title for ${name}`}
+            maxLength={500}
+            onCommit={(v) =>
+              save(item.id, {
+                vintedTitle: v || null,
+                vintedCopyManual: true,
+              })
+            }
+          />
+        )}
+      </td>
+      <td className={tdCls}>
+        {awaitingSheet ? (
+          sheetCopyCell
+        ) : (
+          <TableTextCell
+            area
+            value={s(item.vintedDescription)}
+            ariaLabel={`Vinted description for ${name}`}
+            onCommit={(v) =>
+              save(item.id, {
+                vintedDescription: v || null,
+                vintedCopyManual: true,
+              })
+            }
+          />
+        )}
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          area
+          value={s(item.description)}
+          ariaLabel={`Internal description for ${name}`}
+          onCommit={(v) =>
+            save(item.id, { description: v || null })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          value={s(item.listedDate)}
+          ariaLabel={`Listed date for ${name}`}
+          maxLength={10}
+          onCommit={(v) =>
+            save(item.id, { listedDate: v || null })
+          }
+        />
+      </td>
+      <td className={`${tdCls} px-2`}>
+        <span className="font-mono text-sm text-[var(--dim)]">
+          {item.daysSinceListing == null
+            ? "—"
+            : item.daysSinceListing}
+        </span>
+      </td>
+      <td className={`${tdCls} px-2`}>
+        <input
+          type="checkbox"
+          className="h-5 w-5"
+          aria-label={`On eBay for ${name}`}
+          checked={item.onEbay}
+          onChange={(e) =>
+            save(item.id, { onEbay: e.target.checked })
+          }
+        />
+      </td>
+      <td className={`${tdCls} px-2`}>
+        <input
+          type="checkbox"
+          className="h-5 w-5"
+          aria-label={`On Vinted for ${name}`}
+          checked={item.onVinted}
+          onChange={(e) =>
+            save(item.id, { onVinted: e.target.checked })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        <TableNumCell
+          value={listedShown}
+          ariaLabel={`Listed price for ${name}`}
+          onCommit={(v) => save(item.id, { listedPrice: v })}
+        />
+      </td>
+      <td className={`${tdCls} px-2`}>
+        <input
+          type="checkbox"
+          className="h-5 w-5"
+          aria-label={`Sold for ${name}`}
+          checked={item.sold}
+          onChange={(e) =>
+            save(item.id, { sold: e.target.checked })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        <TableNumCell
+          value={item.soldPrice}
+          ariaLabel={`Sold price for ${name}`}
+          onCommit={(v) => save(item.id, { soldPrice: v })}
+        />
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          value={s(item.soldDate)}
+          ariaLabel={`Sold date for ${name}`}
+          maxLength={10}
+          onCommit={(v) =>
+            save(item.id, { soldDate: v || null })
+          }
+        />
+      </td>
+      <td className={tdCls}>
+        <TableNumCell
+          value={item.shippingCosts}
+          ariaLabel={`Shipping costs for ${name}`}
+          onCommit={(v) => save(item.id, { shippingCosts: v })}
+        />
+      </td>
+      <td className={tdCls}>
+        <TableNumCell
+          value={item.protection}
+          ariaLabel={`Protection for ${name}`}
+          onCommit={(v) => save(item.id, { protection: v })}
+        />
+      </td>
+      <td className={tdCls}>
+        <TableNumCell
+          value={item.vat}
+          ariaLabel={`VAT for ${name}`}
+          onCommit={(v) => save(item.id, { vat: v })}
+        />
+      </td>
+      <td className={`${tdCls} px-2`}>
+        <span className="font-mono text-sm text-[var(--text)]">
+          {gbp(item.total)}
+        </span>
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          value={s(item.soldOn)}
+          ariaLabel={`Sold on for ${name}`}
+          maxLength={120}
+          onCommit={(v) => save(item.id, { soldOn: v || null })}
+        />
+      </td>
+    </>
+  );
+}
+
+function TaxesTable({
+  items,
+  emptyText,
+}: {
+  items: Item[];
+  emptyText: string;
+}) {
   const queryClient = useQueryClient();
   const update = useMutation({
     mutationFn: async (args: { id: number; fields: ItemFields }) =>
@@ -2218,69 +2842,53 @@ function TaxesTable({ items }: { items: Item[] }) {
 
   return (
     <div className="mb-5">
-      <p className="mb-2 text-sm text-[var(--dim)]">
-        Every field from the Taxes Listings tab, edited right here — changes
-        save when you tap out of a cell. Days Since Listing and Total work
-        themselves out from the other fields. Each item's FLIP- ID is shown
-        under its name — that ID never changes, and the Taxes row and
-        listing ID columns at the end link the item to its spreadsheet row
-        and its eBay/Vinted listings. Changing a Bought item's
-        listed price takes its price approval off until you re-approve it,
-        and typing your own eBay or Vinted title or description stops the
-        generated wording overwriting it.
-      </p>
-      <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+      <div className={sheetFrameCls}>
         <table className="w-full border-collapse">
           <thead>
             <tr className="border-b border-[var(--border)]">
-              <th scope="col" className={`${thCls} sticky left-0 z-10 bg-[var(--surface)]`}>
+              <th scope="col" className={thCornerCls}>
                 Item
               </th>
-              <th scope="col" className={thCls}>Manufacturer</th>
-              <th scope="col" className={thCls}>Brand</th>
-              <th scope="col" className={thCls}>Character</th>
-              <th scope="col" className={thCls}>Series</th>
-              <th scope="col" className={thCls}>Year</th>
-              <th scope="col" className={thCls}>Accessories</th>
-              <th scope="col" className={thCls}>Packaging</th>
-              <th scope="col" className={thCls}>Condition</th>
-              <th scope="col" className={thCls}>Condition Notes</th>
-              <th scope="col" className={thCls}>Additional Comments</th>
-              <th scope="col" className={thCls}>eBay Title</th>
-              <th scope="col" className={thCls}>eBay Description</th>
-              <th scope="col" className={thCls}>Vinted Title</th>
-              <th scope="col" className={thCls}>Vinted Description</th>
-              <th scope="col" className={thCls}>Internal description</th>
-              <th scope="col" className={thCls}>Listed Date</th>
-              <th scope="col" className={thCls}>Days Since Listing</th>
-              <th scope="col" className={thCls}>eBay?</th>
-              <th scope="col" className={thCls}>Vinted?</th>
-              <th scope="col" className={thCls}>Listed Price</th>
-              <th scope="col" className={thCls}>Sold?</th>
-              <th scope="col" className={thCls}>Sold Price</th>
-              <th scope="col" className={thCls}>Sold Date</th>
-              <th scope="col" className={thCls}>Shipping Costs</th>
-              <th scope="col" className={thCls}>Protection</th>
-              <th scope="col" className={thCls}>VAT</th>
-              <th scope="col" className={thCls}>Total</th>
-              <th scope="col" className={thCls}>Sold On</th>
-              <th scope="col" className={thCls}>ID approved</th>
-              <th scope="col" className={thCls}>Price approved</th>
-              <th scope="col" className={thCls}>Taxes row</th>
-              <th scope="col" className={thCls}>eBay listing ID</th>
-              <th scope="col" className={thCls}>Vinted listing ID</th>
-              <th scope="col" className={thCls}>Money received</th>
+              <th scope="col" className={thHeadCls}>Manufacturer</th>
+              <th scope="col" className={thHeadCls}>Brand</th>
+              <th scope="col" className={thHeadCls}>Character</th>
+              <th scope="col" className={thHeadCls}>Series</th>
+              <th scope="col" className={thHeadCls}>Year</th>
+              <th scope="col" className={thHeadCls}>Accessories</th>
+              <th scope="col" className={thHeadCls}>Packaging</th>
+              <th scope="col" className={thHeadCls}>Condition</th>
+              <th scope="col" className={thHeadCls}>Condition Notes</th>
+              <th scope="col" className={thHeadCls}>Additional Comments</th>
+              <th scope="col" className={thHeadCls}>eBay Title</th>
+              <th scope="col" className={thHeadCls}>eBay Description</th>
+              <th scope="col" className={thHeadCls}>Vinted Title</th>
+              <th scope="col" className={thHeadCls}>Vinted Description</th>
+              <th scope="col" className={thHeadCls}>Internal description</th>
+              <th scope="col" className={thHeadCls}>Listed Date</th>
+              <th scope="col" className={thHeadCls}>Days Since Listing</th>
+              <th scope="col" className={thHeadCls}>eBay?</th>
+              <th scope="col" className={thHeadCls}>Vinted?</th>
+              <th scope="col" className={thHeadCls}>Listed Price</th>
+              <th scope="col" className={thHeadCls}>Sold?</th>
+              <th scope="col" className={thHeadCls}>Sold Price</th>
+              <th scope="col" className={thHeadCls}>Sold Date</th>
+              <th scope="col" className={thHeadCls}>Shipping Costs</th>
+              <th scope="col" className={thHeadCls}>Protection</th>
+              <th scope="col" className={thHeadCls}>VAT</th>
+              <th scope="col" className={thHeadCls}>Total</th>
+              <th scope="col" className={thHeadCls}>Sold On</th>
+              <th scope="col" className={thHeadCls}>ID approved</th>
+              <th scope="col" className={thHeadCls}>Price approved</th>
+              <th scope="col" className={thHeadCls}>Taxes row</th>
+              <th scope="col" className={thHeadCls}>Spreadsheet</th>
+              <th scope="col" className={thHeadCls}>eBay listing ID</th>
+              <th scope="col" className={thHeadCls}>Vinted listing ID</th>
+              <th scope="col" className={thHeadCls}>Money received</th>
             </tr>
           </thead>
           <tbody>
             {items.map((item) => {
               const name = displayName(item) || "Unnamed item";
-              // On a Bought item the listed price starts from Josh's price
-              // where he set one, otherwise Muse's suggested price.
-              const listedShown =
-                item.stage === "bought"
-                  ? (item.listedPrice ?? item.joshPrice ?? item.priceMid)
-                  : item.listedPrice;
               return (
                 <tr
                   key={item.id}
@@ -2288,284 +2896,7 @@ function TaxesTable({ items }: { items: Item[] }) {
                     item.dropped ? "opacity-60" : ""
                   }`}
                 >
-                  <td
-                    className={`${tdCls} sticky left-0 z-10 min-w-44 bg-[var(--surface)]`}
-                  >
-                    <TableTextCell
-                      value={item.item}
-                      ariaLabel={`Item name for ${name}`}
-                      maxLength={300}
-                      onCommit={(v) => save(item.id, { item: v })}
-                    />
-                    {item.ref && (
-                      <div className="px-1 font-mono text-[10px] text-[var(--dim)]">
-                        {item.ref}
-                      </div>
-                    )}
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      value={s(item.manufacturer)}
-                      ariaLabel={`Manufacturer for ${name}`}
-                      maxLength={200}
-                      onCommit={(v) =>
-                        save(item.id, { manufacturer: v || null })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      value={s(item.brand)}
-                      ariaLabel={`Brand for ${name}`}
-                      maxLength={200}
-                      onCommit={(v) => save(item.id, { brand: v || null })}
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      value={s(item.character)}
-                      ariaLabel={`Character for ${name}`}
-                      maxLength={200}
-                      onCommit={(v) =>
-                        save(item.id, { character: v || null })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      value={s(item.series)}
-                      ariaLabel={`Series for ${name}`}
-                      maxLength={300}
-                      onCommit={(v) => save(item.id, { series: v || null })}
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableNumCell
-                      value={item.year}
-                      ariaLabel={`Year for ${name}`}
-                      onCommit={(v) => save(item.id, { year: v })}
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableSelectCell
-                      value={s(item.accessories)}
-                      ariaLabel={`Accessories for ${name}`}
-                      options={ACCESSORIES_OPTIONS}
-                      onCommit={(v) =>
-                        save(item.id, { accessories: v || null })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableSelectCell
-                      value={s(item.packaging)}
-                      ariaLabel={`Packaging for ${name}`}
-                      options={PACKAGING_OPTIONS}
-                      onCommit={(v) =>
-                        save(item.id, { packaging: v || null })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableSelectCell
-                      value={s(item.condition)}
-                      ariaLabel={`Condition for ${name}`}
-                      options={CONDITION_OPTIONS}
-                      onCommit={(v) =>
-                        save(item.id, { condition: v || null })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      area
-                      value={s(item.conditionNotes)}
-                      ariaLabel={`Condition notes for ${name}`}
-                      onCommit={(v) =>
-                        save(item.id, { conditionNotes: v || null })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      area
-                      value={s(item.additionalComments)}
-                      ariaLabel={`Additional comments for ${name}`}
-                      onCommit={(v) =>
-                        save(item.id, { additionalComments: v || null })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      value={s(item.ebayTitle)}
-                      ariaLabel={`eBay title for ${name}`}
-                      maxLength={500}
-                      onCommit={(v) =>
-                        save(item.id, {
-                          ebayTitle: v || null,
-                          ebayCopyManual: true,
-                        })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      area
-                      value={s(item.ebayDescription)}
-                      ariaLabel={`eBay description for ${name}`}
-                      onCommit={(v) =>
-                        save(item.id, {
-                          ebayDescription: v || null,
-                          ebayCopyManual: true,
-                        })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      value={s(item.vintedTitle)}
-                      ariaLabel={`Vinted title for ${name}`}
-                      maxLength={500}
-                      onCommit={(v) =>
-                        save(item.id, {
-                          vintedTitle: v || null,
-                          vintedCopyManual: true,
-                        })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      area
-                      value={s(item.vintedDescription)}
-                      ariaLabel={`Vinted description for ${name}`}
-                      onCommit={(v) =>
-                        save(item.id, {
-                          vintedDescription: v || null,
-                          vintedCopyManual: true,
-                        })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      area
-                      value={s(item.description)}
-                      ariaLabel={`Internal description for ${name}`}
-                      onCommit={(v) =>
-                        save(item.id, { description: v || null })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      value={s(item.listedDate)}
-                      ariaLabel={`Listed date for ${name}`}
-                      maxLength={10}
-                      onCommit={(v) =>
-                        save(item.id, { listedDate: v || null })
-                      }
-                    />
-                  </td>
-                  <td className={`${tdCls} px-2`}>
-                    <span className="font-mono text-sm text-[var(--dim)]">
-                      {item.daysSinceListing == null
-                        ? "—"
-                        : item.daysSinceListing}
-                    </span>
-                  </td>
-                  <td className={`${tdCls} px-2`}>
-                    <input
-                      type="checkbox"
-                      className="h-5 w-5"
-                      aria-label={`On eBay for ${name}`}
-                      checked={item.onEbay}
-                      onChange={(e) =>
-                        save(item.id, { onEbay: e.target.checked })
-                      }
-                    />
-                  </td>
-                  <td className={`${tdCls} px-2`}>
-                    <input
-                      type="checkbox"
-                      className="h-5 w-5"
-                      aria-label={`On Vinted for ${name}`}
-                      checked={item.onVinted}
-                      onChange={(e) =>
-                        save(item.id, { onVinted: e.target.checked })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableNumCell
-                      value={listedShown}
-                      ariaLabel={`Listed price for ${name}`}
-                      onCommit={(v) => save(item.id, { listedPrice: v })}
-                    />
-                  </td>
-                  <td className={`${tdCls} px-2`}>
-                    <input
-                      type="checkbox"
-                      className="h-5 w-5"
-                      aria-label={`Sold for ${name}`}
-                      checked={item.sold}
-                      onChange={(e) =>
-                        save(item.id, { sold: e.target.checked })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableNumCell
-                      value={item.soldPrice}
-                      ariaLabel={`Sold price for ${name}`}
-                      onCommit={(v) => save(item.id, { soldPrice: v })}
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      value={s(item.soldDate)}
-                      ariaLabel={`Sold date for ${name}`}
-                      maxLength={10}
-                      onCommit={(v) =>
-                        save(item.id, { soldDate: v || null })
-                      }
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableNumCell
-                      value={item.shippingCosts}
-                      ariaLabel={`Shipping costs for ${name}`}
-                      onCommit={(v) => save(item.id, { shippingCosts: v })}
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableNumCell
-                      value={item.protection}
-                      ariaLabel={`Protection for ${name}`}
-                      onCommit={(v) => save(item.id, { protection: v })}
-                    />
-                  </td>
-                  <td className={tdCls}>
-                    <TableNumCell
-                      value={item.vat}
-                      ariaLabel={`VAT for ${name}`}
-                      onCommit={(v) => save(item.id, { vat: v })}
-                    />
-                  </td>
-                  <td className={`${tdCls} px-2`}>
-                    <span className="font-mono text-sm text-[var(--text)]">
-                      {gbp(item.total)}
-                    </span>
-                  </td>
-                  <td className={tdCls}>
-                    <TableTextCell
-                      value={s(item.soldOn)}
-                      ariaLabel={`Sold on for ${name}`}
-                      maxLength={120}
-                      onCommit={(v) => save(item.id, { soldOn: v || null })}
-                    />
-                  </td>
+                  <ItemSheetCells item={item} save={save} />
                   <td className={`${tdCls} px-2`}>
                     <button
                       type="button"
@@ -2600,6 +2931,24 @@ function TaxesTable({ items }: { items: Item[] }) {
                         })
                       }
                     />
+                    {item.taxesRow != null && item.taxesSyncedAt && (
+                      <div className="px-1 text-[10px] whitespace-nowrap text-[var(--dim)]">
+                        Checked {fmtWhen(item.taxesSyncedAt)}
+                      </div>
+                    )}
+                  </td>
+                  <td className={`${tdCls} px-2`}>
+                    {item.taxesRow != null ? (
+                      <span className="text-sm whitespace-nowrap text-[var(--dim)]">
+                        Row {item.taxesRow}
+                      </span>
+                    ) : item.stage === "bought" || item.stage === "uploaded" ? (
+                      <WriteToSpreadsheetButton item={item} compact />
+                    ) : (
+                      <span className="text-sm whitespace-nowrap text-[var(--dim)]">
+                        Bought items only
+                      </span>
+                    )}
                   </td>
                   <td className={tdCls}>
                     <TableTextCell
@@ -2637,15 +2986,1421 @@ function TaxesTable({ items }: { items: Item[] }) {
             {items.length === 0 && (
               <tr>
                 <td
-                  colSpan={35}
+                  colSpan={36}
                   className="px-3 py-6 text-center text-sm text-[var(--dim)]"
                 >
-                  No items in this tab yet.
+                  {emptyText}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
+      </div>
+    </div>
+  );
+}
+
+// One cell of the spreadsheet mirror: the value exactly as the sheet holds
+// it, read-only. Blank cells show an em dash.
+function SheetCell({
+  value,
+  wide = false,
+}: {
+  value: string | null;
+  wide?: boolean;
+}) {
+  return (
+    <span
+      className={`block text-sm text-[var(--text)] ${
+        wide ? "min-w-44 whitespace-pre-wrap break-words" : "min-w-24"
+      }`}
+    >
+      {value?.trim() ? value : "—"}
+    </span>
+  );
+}
+
+// The mirror of the Taxes Listings tab: every row the last update read,
+// in sheet order. A row that belongs to an app item is edited right here
+// — the cells are the item's own fields (Item through Sold On, the same
+// editors as the "to be uploaded" table), so the edits save to the item
+// and "Update to spreadsheet" pushes them back to that sheet row; the
+// values shown are the item's, which can be ahead of the sheet until
+// they're pushed. A row that isn't in the app yet shows the sheet's
+// values read-only, with an "Add to app to edit" button: adding it
+// brings the row into the app linked to its spreadsheet row, after which
+// it edits exactly the same way. Days Since Listing and Total are the
+// sheet's formulas, so they stay read-only either way.
+function SheetMirrorTable({
+  rows,
+  itemsByRef,
+  onEditItem,
+  onImportRow,
+  importingRow,
+}: {
+  rows: SheetRow[];
+  itemsByRef: Map<string, Item>;
+  onEditItem: (item: Item) => void;
+  onImportRow: (row: number) => void;
+  importingRow: number | null;
+}) {
+  const queryClient = useQueryClient();
+  const update = useMutation({
+    mutationFn: async (args: { id: number; fields: ItemFields }) =>
+      await api.updateItem(args),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["flipping"] }),
+  });
+  const save = (id: number, fields: ItemFields) =>
+    update.mutate({ id, fields });
+  const cols: { label: string; get: (r: SheetRow) => string | null; wide?: boolean }[] = [
+    { label: "Item", get: (r) => r.item },
+    { label: "Manufacturer", get: (r) => r.manufacturer },
+    { label: "Brand", get: (r) => r.brand },
+    { label: "Character", get: (r) => r.character },
+    { label: "Series", get: (r) => r.series },
+    { label: "Year", get: (r) => r.year },
+    { label: "Accessories", get: (r) => r.accessories },
+    { label: "Packaging", get: (r) => r.packaging },
+    { label: "Condition", get: (r) => r.condition },
+    { label: "Condition Notes", get: (r) => r.conditionNotes, wide: true },
+    { label: "Additional Comments", get: (r) => r.additionalComments, wide: true },
+    { label: "eBay Title", get: (r) => r.ebayTitle },
+    { label: "eBay Description", get: (r) => r.ebayDescription, wide: true },
+    { label: "Vinted Title", get: (r) => r.vintedTitle },
+    { label: "Vinted Description", get: (r) => r.vintedDescription, wide: true },
+    { label: "Description", get: (r) => r.description, wide: true },
+    { label: "Listed Date", get: (r) => r.listedDate },
+    { label: "Days Since Listing", get: (r) => r.daysSinceListing },
+    { label: "eBay?", get: (r) => r.onEbay },
+    { label: "Vinted?", get: (r) => r.onVinted },
+    { label: "Listed Price", get: (r) => r.listedPrice },
+    { label: "Sold?", get: (r) => r.sold },
+    { label: "Sold Price", get: (r) => r.soldPrice },
+    { label: "Sold Date", get: (r) => r.soldDate },
+    { label: "Shipping Costs", get: (r) => r.shippingCosts },
+    { label: "Protection", get: (r) => r.protection },
+    { label: "VAT", get: (r) => r.vat },
+    { label: "Total", get: (r) => r.total },
+    { label: "Sold On", get: (r) => r.soldOn },
+  ];
+  return (
+    <div className="mb-5">
+      <div className={sheetFrameCls}>
+        <table className="w-full border-collapse">
+          <thead>
+            <tr className="border-b border-[var(--border)]">
+              <th scope="col" className={thCornerCls}>
+                Row
+              </th>
+              <th scope="col" className={thHeadCls}>Tab</th>
+              {cols.map((c) => (
+                <th key={c.label} scope="col" className={thHeadCls}>
+                  {c.label}
+                </th>
+              ))}
+              <th scope="col" className={thHeadCls}>In the app</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => {
+              const linked = r.itemRef ? itemsByRef.get(r.itemRef) : undefined;
+              const rowName = r.item?.trim() || `row ${r.row}`;
+              return (
+                <tr
+                  key={r.row}
+                  className="border-b border-[var(--border)] last:border-0"
+                >
+                  <td
+                    className={`${tdCls} sticky left-0 z-10 bg-[var(--surface)] px-2`}
+                  >
+                    <span className="font-mono text-sm text-[var(--dim)]">
+                      {r.row}
+                    </span>
+                  </td>
+                  <td className={`${tdCls} px-2`}>
+                    <span className="text-xs font-medium whitespace-nowrap text-[var(--text)]">
+                      {STAGES.find((s) => s.key === sheetRowStage(r))?.label ??
+                        sheetRowStage(r)}
+                    </span>
+                  </td>
+                  {linked ? (
+                    <ItemSheetCells
+                      item={linked}
+                      save={save}
+                      stickyFirst={false}
+                    />
+                  ) : (
+                    cols.map((c) => (
+                      <td key={c.label} className={tdCls}>
+                        <SheetCell value={c.get(r)} wide={c.wide} />
+                      </td>
+                    ))
+                  )}
+                  <td className={`${tdCls} px-2`}>
+                    {linked ? (
+                      <div className="flex min-w-28 flex-col items-start gap-1">
+                        <span className="font-mono text-xs text-[var(--text)]">
+                          {linked.ref}
+                        </span>
+                        <span className="text-xs text-[var(--dim)]">
+                          {STAGES.find((s) => s.key === linked.stage)?.label ??
+                            linked.stage}
+                        </span>
+                        <span className="text-xs text-[var(--dim)]">
+                          Editable here — push changes with "Update to
+                          spreadsheet"
+                        </span>
+                        <button
+                          type="button"
+                          className={btnCls}
+                          aria-label={`Open the full editor for spreadsheet ${rowName}`}
+                          onClick={() => onEditItem(linked)}
+                        >
+                          Full editor
+                        </button>
+                      </div>
+                    ) : r.itemRef ? (
+                      <span className="font-mono text-xs text-[var(--dim)]">
+                        {r.itemRef}
+                      </span>
+                    ) : (
+                      <div className="flex min-w-28 flex-col items-start gap-1">
+                        <span className="text-xs whitespace-nowrap text-[var(--dim)]">
+                          Not in the app yet
+                        </span>
+                        <button
+                          type="button"
+                          className={btnCls}
+                          disabled={importingRow != null}
+                          aria-label={`Add spreadsheet ${rowName} to the app so it can be edited`}
+                          onClick={() => onImportRow(r.row)}
+                        >
+                          {importingRow === r.row
+                            ? "Adding…"
+                            : "Add to app to edit"}
+                        </button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// Spreadsheet rows follow the same stock rule as app items (Josh,
+// 9 Dec 2026): sold → Sold, not sold but with a listed date → Uploaded
+// (live), everything else → Bought. The server sends each row's stage;
+// this mirrors the rule client-side as a fallback so older cached rows
+// still split correctly.
+function sheetRowStage(r: SheetRow): "bought" | "uploaded" | "sold" {
+  if (r.stage) return r.stage;
+  const s = (r.sold ?? "").trim().toUpperCase();
+  if (s === "TRUE" || s === "YES" || s === "1") return "sold";
+  const ld = (r.listedDate ?? "").trim();
+  if (ld !== "" && ld !== "—" && ld !== "-") return "uploaded";
+  return "bought";
+}
+
+// The spreadsheet view: a header with the update button, then two
+// sections — "Already on spreadsheet", the mirror of the Listings tab
+// split by the tab you're on (sold rows under Sold, listed-but-unsold
+// rows under Uploaded, the rest under Bought; Prospects and Potential
+// have no spreadsheet rows of their own, so they show the whole sheet),
+// and "To be uploaded to spreadsheet", this tab's app items with no
+// sheet row yet.
+function TaxesSpreadsheetSections({
+  items,
+  allItems,
+  tab,
+  onEditItem,
+}: {
+  items: Item[];
+  allItems: Item[];
+  tab: Stage;
+  onEditItem: (item: Item) => void;
+}) {
+  const queryClient = useQueryClient();
+  const status = useQuery({
+    queryKey: ["taxesSyncStatus"],
+    queryFn: async () => await api.taxesSyncStatus({}),
+    refetchInterval: (query) => (query.state.data?.running ? 4000 : false),
+  });
+  const mirror = useQuery({
+    queryKey: ["taxesSheetRows"],
+    queryFn: async () => await api.listTaxesSheetRows({}),
+  });
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    const running = status.data?.running ?? false;
+    if (wasRunning.current && !running) {
+      queryClient.invalidateQueries({ queryKey: ["flipping"] });
+      queryClient.invalidateQueries({ queryKey: ["taxesSheetRows"] });
+    }
+    wasRunning.current = running;
+  }, [status.data, queryClient]);
+
+  const start = useMutation({
+    mutationFn: async () => await api.syncTaxesSheet({}),
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ["taxesSyncStatus"] });
+      // The update now reads and saves in one go, so when it settles the
+      // mirror and the item rows are already new — refetch both straight
+      // away rather than waiting for a "finished running" transition
+      // that no longer happens.
+      queryClient.invalidateQueries({ queryKey: ["taxesSheetRows"] });
+      queryClient.invalidateQueries({ queryKey: ["flipping"] });
+    },
+  });
+
+  const sheetRows = mirror.data?.rows ?? [];
+  const itemsByRef = useMemo(() => {
+    const m = new Map<string, Item>();
+    for (const i of allItems) {
+      if (i.ref) m.set(i.ref, i);
+    }
+    return m;
+  }, [allItems]);
+  // Split the mirror by stock stage so each tab shows only its own
+  // spreadsheet rows: Bought tab → rows not sold and not listed yet,
+  // Uploaded tab → rows listed but not sold, Sold tab → rows marked
+  // sold. Prospects/Potential aren't stock stages, so they keep the
+  // whole sheet as a reference.
+  const isStockTab = tab === "bought" || tab === "uploaded" || tab === "sold";
+  const sheetCounts = useMemo(() => {
+    const c: Record<"bought" | "uploaded" | "sold", number> = {
+      bought: 0,
+      uploaded: 0,
+      sold: 0,
+    };
+    for (const r of sheetRows) c[sheetRowStage(r)] += 1;
+    return c;
+  }, [sheetRows]);
+  const filteredSheetRows = useMemo(
+    () =>
+      isStockTab
+        ? sheetRows.filter((r) => sheetRowStage(r) === tab)
+        : sheetRows,
+    [sheetRows, isStockTab, tab],
+  );
+  const tabLabel = STAGES.find((s) => s.key === tab)?.label ?? tab;
+  const linkedCount = filteredSheetRows.filter(
+    (r) => r.itemRef != null,
+  ).length;
+  const toUpload = items.filter((i) => i.taxesRow == null);
+  const st = status.data;
+  const syncing = (st?.running ?? false) || start.isPending;
+  const syncedAt = mirror.data?.syncedAt ?? st?.asOf ?? null;
+  const [showAlready, setShowAlready] = useState(true);
+  const [showToUpload, setShowToUpload] = useState(true);
+  const [confirmToSheet, setConfirmToSheet] = useState(false);
+  const [toSheetResult, setToSheetResult] = useState<{
+    written: number;
+    updated: number;
+    unchangedCount: number;
+    skipped: { itemRef: string | null; name: string; reason: string }[];
+  } | null>(null);
+  const [toSheetFailed, setToSheetFailed] = useState<string | null>(null);
+  const updateToSheet = useMutation({
+    mutationFn: async () => await api.updateToSpreadsheet({}),
+    onSuccess: (res) => {
+      setConfirmToSheet(false);
+      if (res.ok) {
+        setToSheetFailed(null);
+        setToSheetResult({
+          written: res.written.length,
+          updated: res.updated.length,
+          unchangedCount: res.unchangedCount,
+          skipped: res.skipped,
+        });
+      } else {
+        setToSheetResult(null);
+        setToSheetFailed(res.error ?? "Couldn't update the spreadsheet.");
+      }
+      queryClient.invalidateQueries({ queryKey: ["flipping"] });
+      queryClient.invalidateQueries({ queryKey: ["taxesSheetRows"] });
+    },
+    onError: (error) => {
+      setConfirmToSheet(false);
+      setToSheetResult(null);
+      setToSheetFailed(
+        error instanceof Error && error.message.trim() !== ""
+          ? `Couldn't update the spreadsheet. ${error.message}`
+          : "Couldn't update the spreadsheet — try again in a moment.",
+      );
+    },
+  });
+  const [confirmImportAll, setConfirmImportAll] = useState(false);
+  const [importAllResult, setImportAllResult] = useState<{
+    added: number;
+    alreadyInApp: number;
+    addedByStage: { bought: number; uploaded: number; sold: number };
+  } | null>(null);
+  const [importAllFailed, setImportAllFailed] = useState<string | null>(null);
+  const importAll = useMutation({
+    mutationFn: async () => await api.importAllSheetRows({}),
+    onSuccess: (res) => {
+      setConfirmImportAll(false);
+      if (res.ok) {
+        setImportAllFailed(null);
+        setImportAllResult({
+          added: res.added,
+          alreadyInApp: res.alreadyInApp,
+          addedByStage: res.addedByStage,
+        });
+      } else {
+        setImportAllResult(null);
+        setImportAllFailed(res.error ?? "Couldn't add the rows to the app.");
+      }
+      queryClient.invalidateQueries({ queryKey: ["flipping"] });
+      queryClient.invalidateQueries({ queryKey: ["taxesSheetRows"] });
+    },
+    onError: () => {
+      setConfirmImportAll(false);
+      setImportAllResult(null);
+      setImportAllFailed(
+        "Couldn't add the rows to the app — try again in a moment.",
+      );
+    },
+  });
+  const [importError, setImportError] = useState<string | null>(null);
+  const importRow = useMutation({
+    mutationFn: async (row: number) => await api.importSheetRow({ row }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setImportError(null);
+        queryClient.invalidateQueries({ queryKey: ["flipping"] });
+        queryClient.invalidateQueries({ queryKey: ["taxesSheetRows"] });
+      } else {
+        setImportError(res.error ?? "Couldn't add that row to the app.");
+      }
+    },
+    onError: () =>
+      setImportError(
+        "Couldn't add that row to the app — try again in a moment.",
+      ),
+  });
+  const writableCount = allItems.filter(
+    (i) =>
+      (i.stage === "bought" || i.stage === "uploaded") &&
+      i.taxesRow == null &&
+      !i.dropped &&
+      i.idApproved &&
+      i.priceApproved &&
+      (i.manufacturer?.trim() ?? "") !== "" &&
+      (i.brand?.trim() ?? "") !== "" &&
+      (i.listedPrice ?? i.joshPrice ?? i.priceMid) != null,
+  ).length;
+  const onSheetCount = allItems.filter(
+    (i) => i.taxesRow != null && !i.dropped,
+  ).length;
+  const notInAppCount = sheetRows.filter((r) => r.itemRef == null).length;
+
+  return (
+    <div>
+      <div className="mb-3 flex flex-wrap items-center gap-3">
+        <div className="min-w-48 flex-1">
+          <h2 className="text-lg font-semibold text-[var(--text)]">
+            Taxes spreadsheet
+          </h2>
+          <p className="text-sm text-[var(--dim)]">
+            {syncing
+              ? "Reading your Taxes spreadsheet now — this usually takes a few seconds."
+              : syncedAt
+                ? `Showing your spreadsheet as it was at ${fmtWhen(syncedAt)}.`
+                : "Your spreadsheet hasn't been pulled into the app yet."}
+          </p>
+          <p className="text-sm text-[var(--dim)]">
+            Updating also brings the listing and sale details recorded on
+            the spreadsheet — sold, sold price, sold date, sold on,
+            shipping, protection, VAT — into the items linked to those
+            rows, so a sale you fill in on the sheet shows on the item
+            here and moves it to Sold.
+          </p>
+          {st?.error && !syncing && (
+            <p className="text-sm text-[var(--bad)]">{st.error}</p>
+          )}
+          {start.isError && !st?.error && (
+            <p className="text-sm text-[var(--bad)]">
+              The update failed — try again.
+            </p>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className={btnPrimaryCls}
+            disabled={syncing}
+            onClick={() => start.mutate()}
+          >
+            {syncing ? "Updating…" : "Update from the Taxes spreadsheet"}
+          </button>
+          <button
+            type="button"
+            className={btnCls}
+            disabled={updateToSheet.isPending}
+            onClick={() => {
+              setToSheetResult(null);
+              setToSheetFailed(null);
+              setConfirmToSheet((v) => !v);
+            }}
+            aria-label="Update to spreadsheet"
+          >
+            {updateToSheet.isPending ? "Writing…" : "Update to spreadsheet"}
+          </button>
+          <button
+            type="button"
+            className={btnCls}
+            disabled={importAll.isPending || notInAppCount === 0}
+            onClick={() => {
+              setImportAllResult(null);
+              setImportAllFailed(null);
+              setConfirmImportAll((v) => !v);
+            }}
+            aria-label="Add everything not in the app to the app"
+          >
+            {importAll.isPending
+              ? "Adding…"
+              : notInAppCount > 0
+                ? `Add everything to the app (${notInAppCount})`
+                : "Everything is in the app"}
+          </button>
+        </div>
+      </div>
+      {confirmImportAll && (
+        <div className="mb-3 rounded-xl border border-[var(--accent)] bg-[var(--surface)] p-3">
+          <p className="text-sm text-[var(--text)]">
+            Add all {notInAppCount} spreadsheet row
+            {notInAppCount === 1 ? "" : "s"} that{" "}
+            {notInAppCount === 1 ? "isn't" : "aren't"} in the app yet? Each
+            one becomes an app item with the spreadsheet's values, linked
+            to its spreadsheet row and sitting in the tab it belongs to
+            (sold rows in Sold, listed rows in Uploaded, the rest in
+            Bought), so it can be edited here and pushed back with "Update
+            to spreadsheet". Rows already in the app are left alone, and
+            nothing is written to the spreadsheet.
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              className={btnPrimaryCls}
+              disabled={importAll.isPending}
+              onClick={() => importAll.mutate()}
+              aria-label="Confirm add everything to the app"
+            >
+              {importAll.isPending
+                ? "Adding…"
+                : "Yes, add everything to the app"}
+            </button>
+            <button
+              type="button"
+              className={btnCls}
+              onClick={() => setConfirmImportAll(false)}
+              aria-label="Cancel add everything to the app"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {importAllFailed && (
+        <p className="mb-3 text-sm text-[var(--bad)]">{importAllFailed}</p>
+      )}
+      {importAllResult && (
+        <div className="mb-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-sm text-[var(--text)]">
+          <p>
+            {importAllResult.added > 0 ? (
+              <>
+                Added {importAllResult.added} spreadsheet row
+                {importAllResult.added === 1 ? "" : "s"} to the app —{" "}
+                {importAllResult.addedByStage.bought} in Bought,{" "}
+                {importAllResult.addedByStage.uploaded} in Uploaded and{" "}
+                {importAllResult.addedByStage.sold} in Sold.
+              </>
+            ) : (
+              "Nothing new to add — every spreadsheet row is already in the app."
+            )}
+            {importAllResult.alreadyInApp > 0 &&
+              ` ${importAllResult.alreadyInApp} row${importAllResult.alreadyInApp === 1 ? " was" : "s were"} already in the app and left as they are.`}
+          </p>
+        </div>
+      )}
+      {confirmToSheet && (
+        <div className="mb-3 rounded-xl border border-[var(--accent)] bg-[var(--surface)] p-3">
+          <p className="text-sm text-[var(--text)]">
+            Write to your Taxes spreadsheet now? This writes{" "}
+            {writableCount} new item{writableCount === 1 ? "" : "s"} that{" "}
+            {writableCount === 1 ? "is" : "are"} ready (ID and price
+            approved, manufacturer and brand filled in), and pushes any
+            changes you've made in the app — in the cards, the editor or
+            the spreadsheet table — for the {onSheetCount} item
+            {onSheetCount === 1 ? "" : "s"} already on the spreadsheet.
+            Items that aren't ready yet are skipped and listed afterwards
+            — nothing is written twice.
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              className={btnPrimaryCls}
+              disabled={updateToSheet.isPending}
+              onClick={() => updateToSheet.mutate()}
+              aria-label="Confirm update to spreadsheet"
+            >
+              {updateToSheet.isPending
+                ? "Writing…"
+                : "Yes, update the spreadsheet"}
+            </button>
+            <button
+              type="button"
+              className={btnCls}
+              onClick={() => setConfirmToSheet(false)}
+              aria-label="Cancel update to spreadsheet"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {toSheetFailed && (
+        <p className="mb-3 text-sm text-[var(--bad)]">{toSheetFailed}</p>
+      )}
+      {importError && (
+        <p className="mb-3 text-sm text-[var(--bad)]">{importError}</p>
+      )}
+      {toSheetResult && (
+        <div className="mb-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-sm text-[var(--text)]">
+          <p>
+            Spreadsheet updated: {toSheetResult.written} new item
+            {toSheetResult.written === 1 ? "" : "s"} written,{" "}
+            {toSheetResult.updated} item
+            {toSheetResult.updated === 1 ? "" : "s"} already on the
+            spreadsheet updated with your changes,{" "}
+            {toSheetResult.unchangedCount} already up to date.
+          </p>
+          {toSheetResult.skipped.length > 0 && (
+            <>
+              <p className="mt-2 font-medium">
+                Skipped — not ready to write yet:
+              </p>
+              <ul className="mt-1 list-disc pl-5 text-[var(--dim)]">
+                {toSheetResult.skipped.map((s, idx) => (
+                  <li key={`${s.itemRef ?? "item"}-${idx}`}>
+                    {s.name}
+                    {s.itemRef ? ` (${s.itemRef})` : ""} — {s.reason}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      )}
+      <p className="mb-2 text-sm text-[var(--dim)]">
+        Your Taxes spreadsheet's Listings tab is split across the tabs the
+        same way your stock is: rows marked sold sit under Sold, rows
+        listed but not sold sit under Uploaded, and everything else sits
+        under Bought — including rows that were never in this app.
+        {sheetRows.length > 0 &&
+          ` Right now that's Bought ${sheetCounts.bought} · Uploaded ${sheetCounts.uploaded} · Sold ${sheetCounts.sold} (${sheetRows.length} rows in total).`}{" "}
+        Updating only reads the spreadsheet. Rows that are in the app
+        can be edited right here in this table — the edits save to the
+        app item, and "Update to spreadsheet" pushes them back to the
+        sheet. A row that isn't in the app yet has an "Add to app to
+        edit" button on it: adding it brings the row into the app,
+        linked to its spreadsheet row and sitting in the tab it belongs
+        to, ready to edit the same way — or use "Add everything to the
+        app" above to bring in every row that isn't in the app yet in
+        one go. Writing goes the other way: "Update to spreadsheet"
+        above writes every ready Bought item that isn't on the sheet yet
+        (ID and price both approved, manufacturer and brand filled in)
+        and pushes any changes you've made in the app for items already
+        on the sheet; a single Bought item can also be written on its own
+        with its "Write to spreadsheet" button (on its card, in its
+        editor, and in the table below). Either way, writing pulls the
+        sheet's generated eBay and Vinted titles and descriptions back
+        onto the item. In the "to be uploaded" table further down, every
+        field is edited right here and saves when you tap out of a cell;
+        changing a Bought item's listed price there takes its price
+        approval off until you re-approve it.
+      </p>
+
+      <div
+        className="mt-4 flex flex-wrap items-center gap-2"
+        role="group"
+        aria-label="Choose which spreadsheet sections to show"
+      >
+        <span className="text-sm font-medium text-[var(--dim)]">Show:</span>
+        <label
+          className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium ${
+            showAlready
+              ? "border-[var(--accent)] bg-[var(--surface)] text-[var(--text)]"
+              : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] opacity-70"
+          }`}
+        >
+          <input
+            type="checkbox"
+            checked={showAlready}
+            onChange={(e) => setShowAlready(e.target.checked)}
+            aria-label="Show Already on spreadsheet"
+          />
+          Already on spreadsheet
+          {isStockTab
+            ? ` — ${tabLabel} (${filteredSheetRows.length} of ${sheetRows.length})`
+            : ` (${sheetRows.length})`}
+        </label>
+        <label
+          className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium ${
+            showToUpload
+              ? "border-[var(--accent)] bg-[var(--surface)] text-[var(--text)]"
+              : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)] opacity-70"
+          }`}
+        >
+          <input
+            type="checkbox"
+            checked={showToUpload}
+            onChange={(e) => setShowToUpload(e.target.checked)}
+            aria-label="Show Not already on spreadsheet"
+          />
+          Not already on spreadsheet — to be uploaded ({toUpload.length})
+        </label>
+        {!showAlready && !showToUpload && (
+          <span className="text-sm text-[var(--dim)]">
+            Both sections are hidden — tick one above to show it again.
+          </span>
+        )}
+      </div>
+
+      {showAlready && (
+        <>
+      <div className="mt-5 mb-1 flex flex-wrap items-center gap-2">
+        <h3 className="text-base font-semibold text-[var(--text)]">
+          Already on spreadsheet
+          {isStockTab
+            ? ` — ${tabLabel} (${filteredSheetRows.length})`
+            : ` (${sheetRows.length})`}
+        </h3>
+        <button
+          type="button"
+          className="text-sm text-[var(--dim)] underline underline-offset-2"
+          onClick={() => setShowAlready(false)}
+          aria-label="Hide Already on spreadsheet"
+        >
+          Hide
+        </button>
+      </div>
+      <p className="mb-2 text-sm text-[var(--dim)]">
+        {isStockTab
+          ? tab === "sold"
+            ? "Spreadsheet rows marked as sold, as of the last update. Switch to Bought or Uploaded to see the rest of the sheet."
+            : tab === "uploaded"
+              ? "Spreadsheet rows with a listed date that aren't sold yet — live listings, as of the last update. Switch to Bought or Sold to see the rest of the sheet."
+              : "Spreadsheet rows that aren't sold and have no listed date yet, as of the last update. Switch to Uploaded or Sold to see the rest of the sheet."
+          : "The whole Listings tab as of the last update."}
+        {filteredSheetRows.length > 0 &&
+          ` ${linkedCount} of ${filteredSheetRows.length} rows shown are in the app and can be edited right here; the rest are marked "Not in the app yet" — add one to the app from its row to edit it.`}
+        {sheetRows.length > 0 &&
+          ` Across the whole sheet: Bought ${sheetCounts.bought} · Uploaded ${sheetCounts.uploaded} · Sold ${sheetCounts.sold}.`}
+      </p>
+      {mirror.isPending ? (
+        <p className="mb-5 text-sm text-[var(--dim)]">
+          Loading your spreadsheet…
+        </p>
+      ) : sheetRows.length === 0 ? (
+        <p className="mb-5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-6 text-center text-sm text-[var(--dim)]">
+          Nothing here yet — tap "Update from the Taxes spreadsheet" above
+          and everything on the Listings tab will show here, exactly as it
+          is on the sheet.
+        </p>
+      ) : filteredSheetRows.length > 0 ? (
+        <SheetMirrorTable
+          rows={filteredSheetRows}
+          itemsByRef={itemsByRef}
+          onEditItem={onEditItem}
+          onImportRow={(row) => importRow.mutate(row)}
+          importingRow={importRow.isPending ? (importRow.variables ?? null) : null}
+        />
+      ) : (
+        <p className="mb-5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-6 text-center text-sm text-[var(--dim)]">
+          No spreadsheet rows in {tabLabel} yet. Rows are split as: sold
+          → Sold, listed but not sold → Uploaded, everything else →
+          Bought. Check the Bought, Uploaded and Sold tabs to see the
+          rest of your spreadsheet.
+        </p>
+      )}
+
+        </>
+      )}
+
+      {showToUpload && (
+        <>
+      <div className="mt-5 mb-1 flex flex-wrap items-center gap-2">
+        <h3 className="text-base font-semibold text-[var(--text)]">
+          To be uploaded to spreadsheet ({toUpload.length})
+        </h3>
+        <button
+          type="button"
+          className="text-sm text-[var(--dim)] underline underline-offset-2"
+          onClick={() => setShowToUpload(false)}
+          aria-label="Hide Not already on spreadsheet"
+        >
+          Hide
+        </button>
+      </div>
+      <p className="mb-2 text-sm text-[var(--dim)]">
+        This tab's app items that aren't on the spreadsheet yet. A Bought
+        item goes on the spreadsheet when you press its "Write to
+        spreadsheet" button — only once its ID and price are both approved
+        — and it leaves this list as soon as its Listings row is recorded:
+        by the write, by the update above finding it there, or by you
+        filling in its Taxes row in the table. The eBay and Vinted title
+        and description columns stay blank here — the spreadsheet
+        generates them when the item is written, and they're pulled back
+        onto the item then.
+      </p>
+      <TaxesTable
+        items={toUpload}
+        emptyText="Everything in this tab is already on the spreadsheet."
+      />
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Check selected items from uploaded photos
+// ---------------------------------------------------------------------------
+
+type PhotoCheckResult =
+  ApiResponse<typeof api, "checkItemsFromPhotos">["results"][number];
+
+const VERDICT_TEXT: Record<PhotoCheckResult["verdict"], string> = {
+  matches: "Matches its current identification",
+  different: "Looks different",
+  not_visible: "Not in the photos",
+  unclear: "Couldn't tell from the photos",
+};
+
+// Select items, upload photos of them, and Muse checks what each item
+// actually is against its current identification (Josh, 9 Dec 2026 —
+// handiest in Prospects, available in every tab). Nothing is changed or
+// approved automatically: each result is shown for review, and a
+// suggested identification is only applied when Josh taps the button on
+// that result — applying it also takes the ID approval back off so the
+// new identification gets reviewed like any other.
+function PhotoCheckPanel({
+  items,
+  onClose,
+}: {
+  items: Item[];
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [files, setFiles] = useState<File[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [applied, setApplied] = useState<Set<number>>(new Set());
+
+  const check = useMutation({
+    mutationFn: async () => {
+      const images: { dataBase64: string; mimeType: string }[] = [];
+      for (const f of files.slice(0, 6)) {
+        const { dataBase64, mimeType } = await fileToBase64(f);
+        images.push({ dataBase64, mimeType });
+      }
+      return await api.checkItemsFromPhotos({
+        itemIds: items.map((i) => i.id),
+        images,
+      });
+    },
+    onError: (e) =>
+      setError(
+        e instanceof Error ? e.message : "The check couldn't be run — try again.",
+      ),
+    onSuccess: (res) => {
+      if (!res.ok) {
+        setError(res.error ?? "The check couldn't be run — try again.");
+        return;
+      }
+      setError(null);
+      queryClient.invalidateQueries({ queryKey: ["flipping"] });
+    },
+  });
+
+  const applyId = useMutation({
+    mutationFn: async (r: PhotoCheckResult) => {
+      const name = [r.identifiedCharacter, r.identifiedSeries]
+        .filter((p) => p != null && p !== "")
+        .join(" ");
+      return await api.updateItem({
+        id: r.itemId,
+        fields: {
+          idApproved: false,
+          ...(name !== "" ? { item: name } : {}),
+          ...(r.identifiedCharacter != null
+            ? { character: r.identifiedCharacter }
+            : {}),
+          ...(r.identifiedSeries != null ? { series: r.identifiedSeries } : {}),
+          ...(r.identifiedManufacturer != null
+            ? { manufacturer: r.identifiedManufacturer }
+            : {}),
+          ...(r.identifiedBrand != null ? { brand: r.identifiedBrand } : {}),
+          ...(r.identifiedYear != null ? { year: r.identifiedYear } : {}),
+        },
+      });
+    },
+    onError: (e) =>
+      setError(
+        e instanceof Error
+          ? e.message
+          : "That identification couldn't be applied — try again.",
+      ),
+    onSuccess: (_res, r) => {
+      setApplied((prev) => new Set(prev).add(r.itemId));
+      queryClient.invalidateQueries({ queryKey: ["flipping"] });
+    },
+  });
+
+  const results = check.data?.ok ? check.data.results : [];
+  const identifiedAs = (r: PhotoCheckResult): string =>
+    [
+      [r.identifiedCharacter, r.identifiedSeries]
+        .filter((p) => p != null && p !== "")
+        .join(" — "),
+      [r.identifiedManufacturer, r.identifiedBrand]
+        .filter((p) => p != null && p !== "")
+        .join(" "),
+      r.identifiedYear != null ? String(r.identifiedYear) : "",
+    ]
+      .filter((p) => p !== "")
+      .join(" · ");
+
+  return (
+    <div className="mb-4 rounded-xl border border-[var(--accent)] bg-[var(--surface)] p-3">
+      <div className="flex items-start justify-between gap-2">
+        <h3 className="text-base font-semibold text-[var(--text)]">
+          Check {items.length} selected item{items.length === 1 ? "" : "s"}{" "}
+          from photos
+        </h3>
+        <button
+          type="button"
+          className={btnCls}
+          onClick={onClose}
+          aria-label="Close photo check"
+        >
+          Close
+        </button>
+      </div>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        Upload photos of these items and Muse will check what each one is
+        against its current identification. Nothing is changed or approved
+        automatically — you review each result below, and a suggestion is
+        only applied when you tap its button. Photos of items from one
+        bundle are saved to that bundle's photo pool.
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <label className={btnCls}>
+          {files.length === 0
+            ? "Choose photos"
+            : `${files.length} photo${files.length === 1 ? "" : "s"} chosen`}
+          <input
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            aria-label="Photos to check the selected items against"
+            onChange={(e) => {
+              setFiles(Array.from(e.target.files ?? []).slice(0, 6));
+              setError(null);
+            }}
+          />
+        </label>
+        <button
+          type="button"
+          className={btnPrimaryCls}
+          disabled={files.length === 0 || check.isPending}
+          onClick={() => check.mutate()}
+        >
+          {check.isPending
+            ? "Checking…"
+            : `Run check on ${items.length} item${items.length === 1 ? "" : "s"}`}
+        </button>
+        {files.length > 0 && (
+          <span className="text-sm text-[var(--dim)]">
+            {files.map((f) => f.name).join(", ")}
+          </span>
+        )}
+      </div>
+      {error && (
+        <p className="mt-2 text-sm text-[var(--bad)]" role="alert">
+          {error}
+        </p>
+      )}
+      {check.data?.ok && check.data.photosNote && (
+        <p className="mt-2 text-sm text-[var(--dim)]">{check.data.photosNote}</p>
+      )}
+      {results.length > 0 && (
+        <ul className="mt-3 space-y-2">
+          {results.map((r) => {
+            const suggestion = identifiedAs(r);
+            const canApply =
+              r.verdict === "different" &&
+              r.identifiedCharacter != null &&
+              !applied.has(r.itemId);
+            return (
+              <li
+                key={r.itemId}
+                className="rounded-lg border border-[var(--border)] p-3"
+              >
+                <p className="text-sm font-medium text-[var(--text)]">
+                  {r.name}
+                  {r.itemRef ? (
+                    <span className="ml-2 font-mono text-xs text-[var(--dim)]">
+                      {r.itemRef}
+                    </span>
+                  ) : null}
+                </p>
+                <p className="mt-1 text-sm text-[var(--text)]">
+                  <span className="font-medium">{VERDICT_TEXT[r.verdict]}</span>
+                  <span className="text-[var(--dim)]">
+                    {" "}
+                    · confidence: {r.confidence}
+                  </span>
+                </p>
+                {suggestion !== "" && r.verdict === "different" && (
+                  <p className="mt-1 text-sm text-[var(--text)]">
+                    Looks like: {suggestion}
+                  </p>
+                )}
+                {r.notes && (
+                  <p className="mt-1 text-sm text-[var(--dim)]">{r.notes}</p>
+                )}
+                {canApply && (
+                  <button
+                    type="button"
+                    className={`${btnCls} mt-2`}
+                    disabled={applyId.isPending}
+                    onClick={() => applyId.mutate(r)}
+                    aria-label={`Use the suggested identification for ${r.name}`}
+                  >
+                    Use this identification
+                  </button>
+                )}
+                {applied.has(r.itemId) && (
+                  <p className="mt-2 text-sm text-[var(--accent)]">
+                    Identification updated — it needs approving again now
+                    it's changed.
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// eBay sync — read-only, through Josh's V27 eBay backend. The settings
+// (backend URL + API key) are entered here and stored server-side; the
+// key is never shown back, only whether one is saved. "Check eBay" pulls
+// the Vault 27 offers and orders and proposes changes — live listings
+// for Uploaded, orders for Sold — and nothing on an item changes until
+// Josh approves a proposal. Nothing is ever sent to eBay.
+// ---------------------------------------------------------------------------
+
+type EbayProposal = ApiResponse<
+  typeof api,
+  "listEbayProposals"
+>["proposals"][number];
+
+const EBAY_KIND_LABELS: Record<EbayProposal["kind"], string> = {
+  offer_live: "Live on eBay",
+  offer_ended: "Listing ended",
+  order_sold: "Sold on eBay",
+};
+
+const EBAY_BASIS_LABELS: Record<EbayProposal["matchBasis"], string> = {
+  listing_id: "Matched by eBay listing ID",
+  sku: "Matched by listing SKU = item reference",
+  title_price: "Matched by title + price",
+  title_live: "Matched by title + already live",
+};
+
+function EbaySyncPanel({ onClose }: { onClose: () => void }) {
+  const queryClient = useQueryClient();
+  const settings = useQuery({
+    queryKey: ["ebaySettings"],
+    queryFn: async () => await api.getEbaySettings({}),
+  });
+  const proposals = useQuery({
+    queryKey: ["ebayProposals"],
+    queryFn: async () => await api.listEbayProposals({}),
+  });
+  const [backendUrl, setBackendUrl] = useState("");
+  const [urlTouched, setUrlTouched] = useState(false);
+  const [apiKey, setApiKey] = useState("");
+  const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
+  const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
+  const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
+  const [decideError, setDecideError] = useState<string | null>(null);
+
+  const savedUrl = settings.data?.backendUrl ?? "";
+  const urlValue = urlTouched ? backendUrl : savedUrl;
+  const keySaved = settings.data?.apiKeySaved ?? false;
+
+  const invalidateAll = () => {
+    queryClient.invalidateQueries({ queryKey: ["ebaySettings"] });
+    queryClient.invalidateQueries({ queryKey: ["ebayProposals"] });
+    queryClient.invalidateQueries({ queryKey: ["flipping"] });
+  };
+
+  const saveSettings = useMutation({
+    mutationFn: async () =>
+      await api.saveEbaySettings({
+        backendUrl: urlValue,
+        apiKey: apiKey.trim() === "" ? null : apiKey,
+        clearApiKey: false,
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setApiKey("");
+        setUrlTouched(false);
+        setSettingsMsg("Settings saved.");
+      } else {
+        setSettingsMsg(res.error ?? "Couldn't save the settings.");
+      }
+      queryClient.invalidateQueries({ queryKey: ["ebaySettings"] });
+    },
+    onError: () =>
+      setSettingsMsg("Couldn't save the settings — try again in a moment."),
+  });
+
+  const clearKey = useMutation({
+    mutationFn: async () =>
+      await api.saveEbaySettings({
+        backendUrl: urlValue || savedUrl,
+        apiKey: null,
+        clearApiKey: true,
+      }),
+    onSuccess: (res) => {
+      setSettingsMsg(
+        res.ok
+          ? "Saved API key removed — the eBay check can't run until a key is saved again."
+          : (res.error ?? "Couldn't remove the key."),
+      );
+      queryClient.invalidateQueries({ queryKey: ["ebaySettings"] });
+    },
+    onError: () => setSettingsMsg("Couldn't remove the key — try again."),
+  });
+
+  const testConnection = useMutation({
+    mutationFn: async () => await api.testEbayConnection({}),
+    onSuccess: (res) =>
+      setTestMsg(
+        res.ok
+          ? { ok: true, text: "Connected — the backend answered and the saved key works." }
+          : { ok: false, text: res.error ?? "The test failed." },
+      ),
+    onError: () =>
+      setTestMsg({ ok: false, text: "The test failed — try again in a moment." }),
+  });
+
+  const runSync = useMutation({
+    mutationFn: async () => await api.syncEbay({}),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setSyncMsg({
+          ok: true,
+          text: `Checked ${res.offersSeen} eBay offers and ${res.ordersSeen} order lines: ${res.newProposals} new change${res.newProposals === 1 ? "" : "s"} to approve below, ${res.alreadyRecorded} already recorded, ${res.unmatchedOffers + res.unmatchedOrders} on eBay with no confident match in the app (left alone).`,
+        });
+      } else {
+        setSyncMsg({ ok: false, text: res.error ?? "The eBay check failed." });
+      }
+      invalidateAll();
+    },
+    onError: () =>
+      setSyncMsg({
+        ok: false,
+        text: "The eBay check failed — try again in a moment.",
+      }),
+  });
+
+  const applyProposal = useMutation({
+    mutationFn: async (id: number) => await api.applyEbayProposal({ id }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setDecideError(null);
+      } else {
+        setDecideError(res.error ?? "Couldn't apply that change.");
+      }
+      invalidateAll();
+    },
+    onError: () =>
+      setDecideError("Couldn't apply that change — try again in a moment."),
+  });
+
+  const dismissProposal = useMutation({
+    mutationFn: async (id: number) => await api.dismissEbayProposal({ id }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setDecideError(null);
+      } else {
+        setDecideError(res.error ?? "Couldn't dismiss that change.");
+      }
+      invalidateAll();
+    },
+    onError: () =>
+      setDecideError("Couldn't dismiss that change — try again in a moment."),
+  });
+
+  const allProposals = proposals.data?.proposals ?? [];
+  const pending = allProposals.filter((p) => p.status === "pending");
+  const decided = allProposals.filter((p) => p.status !== "pending");
+  const st = settings.data;
+
+  return (
+    <div className="mb-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold text-[var(--text)]">
+            eBay sync — Vault 27
+          </h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            Read-only: checking eBay never changes anything there, and
+            nothing here changes until you approve it below. Live eBay
+            listings are proposed for Uploaded; eBay orders are proposed
+            as sales for Sold. A match is never made on a title alone —
+            it needs the listing ID recorded on the item, the listing's
+            SKU being the item's reference, or the title plus the price
+            (or the item already being live, for an auction).
+          </p>
+          {st?.lastSyncAt && (
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              Last check: {fmtWhen(st.lastSyncAt)}
+              {st.lastSyncSummary ? ` — ${st.lastSyncSummary}` : ""}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          className={btnCls}
+          onClick={onClose}
+          aria-label="Close eBay sync"
+        >
+          Close
+        </button>
+      </div>
+
+      <div className="mt-4 grid gap-3 sm:grid-cols-2">
+        <div>
+          <span className={labelCls}>eBay backend URL</span>
+          <input
+            {...FIELDS.saveEbaySettings.backendUrl}
+            className={inputCls}
+            aria-label="eBay backend URL"
+            value={urlValue}
+            onChange={(e) => {
+              setUrlTouched(true);
+              setBackendUrl(e.target.value);
+            }}
+          />
+        </div>
+        <div>
+          <span className={labelCls}>
+            Backend API key{" "}
+            {keySaved ? "(saved — leave blank to keep it)" : "(not saved yet)"}
+          </span>
+          <input
+            {...FIELDS.saveEbaySettings.apiKey}
+            type="password"
+            autoComplete="off"
+            className={inputCls}
+            aria-label="eBay backend API key"
+            placeholder={keySaved ? "Saved — type a new key to replace it" : "Paste the APP_API_KEY"}
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+          />
+        </div>
+      </div>
+      <p className="mt-2 text-sm text-[var(--dim)]">
+        The key is stored on the server only — it isn't shown back here
+        or sent anywhere except to your backend as the sign-in for each
+        check. It's the APP_API_KEY you set on the backend in Netlify.
+      </p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button
+          type="button"
+          className={btnPrimaryCls}
+          disabled={saveSettings.isPending}
+          onClick={() => saveSettings.mutate()}
+        >
+          {saveSettings.isPending ? "Saving…" : "Save settings"}
+        </button>
+        <button
+          type="button"
+          className={btnCls}
+          disabled={testConnection.isPending || !keySaved}
+          onClick={() => testConnection.mutate()}
+          aria-label="Test the eBay backend connection"
+        >
+          {testConnection.isPending ? "Testing…" : "Test connection"}
+        </button>
+        {keySaved && (
+          <button
+            type="button"
+            className={btnCls}
+            disabled={clearKey.isPending}
+            onClick={() => clearKey.mutate()}
+            aria-label="Remove the saved eBay backend API key"
+          >
+            Remove saved key
+          </button>
+        )}
+      </div>
+      {settingsMsg && (
+        <p className="mt-2 text-sm text-[var(--text)]">{settingsMsg}</p>
+      )}
+      {testMsg && (
+        <p
+          className={`mt-2 text-sm ${testMsg.ok ? "text-[var(--accent)]" : "text-[var(--bad)]"}`}
+        >
+          {testMsg.text}
+        </p>
+      )}
+
+      <div className="mt-5 border-t border-[var(--border)] pt-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            className={btnPrimaryCls}
+            disabled={runSync.isPending || !keySaved}
+            onClick={() => runSync.mutate()}
+          >
+            {runSync.isPending ? "Checking eBay…" : "Check eBay for changes"}
+          </button>
+          {!keySaved && (
+            <span className="text-sm text-[var(--dim)]">
+              Save the backend API key above first — the check signs in
+              with it.
+            </span>
+          )}
+          {pending.length > 0 && (
+            <span className="text-sm font-medium text-[var(--text)]">
+              {pending.length} change{pending.length === 1 ? "" : "s"} waiting
+              for your approval
+            </span>
+          )}
+        </div>
+        {syncMsg && (
+          <p
+            className={`mt-2 text-sm ${syncMsg.ok ? "text-[var(--text)]" : "text-[var(--bad)]"}`}
+          >
+            {syncMsg.text}
+          </p>
+        )}
+        {decideError && (
+          <p className="mt-2 text-sm text-[var(--bad)]">{decideError}</p>
+        )}
+
+        {proposals.isPending && (
+          <p className="mt-3 text-sm text-[var(--dim)]">Loading changes…</p>
+        )}
+        {!proposals.isPending && pending.length === 0 && (
+          <p className="mt-3 text-sm text-[var(--dim)]">
+            No changes are waiting. Run a check and anything eBay shows
+            that the app doesn't yet — a listing gone live, a sale — will
+            appear here for your approval first.
+          </p>
+        )}
+        {pending.length > 0 && (
+          <ul className="mt-3 space-y-3">
+            {pending.map((p) => (
+              <li
+                key={p.id}
+                className="rounded-xl border border-[var(--border)] p-3"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <Chip tone={p.kind === "order_sold" ? "ok" : undefined}>
+                    {EBAY_KIND_LABELS[p.kind]}
+                  </Chip>
+                  <span className="font-medium text-[var(--text)]">
+                    {p.itemName ?? "Unnamed item"}
+                  </span>
+                  {p.itemRef && (
+                    <span className="font-mono text-xs text-[var(--dim)]">
+                      {p.itemRef}
+                    </span>
+                  )}
+                  <Chip tone="dim">{EBAY_BASIS_LABELS[p.matchBasis]}</Chip>
+                </div>
+                {p.ebayTitle && p.kind === "order_sold" && (
+                  <p className="mt-1 text-sm text-[var(--dim)]">
+                    On eBay: “{p.ebayTitle}”
+                    {p.ebayPrice != null ? ` · ${gbp(p.ebayPrice)}` : ""}
+                    {p.ebayOrderId ? ` · order ${p.ebayOrderId}` : ""}
+                  </p>
+                )}
+                {p.kind !== "order_sold" && p.ebayListingId && (
+                  <p className="mt-1 text-sm text-[var(--dim)]">
+                    eBay listing {p.ebayListingId}
+                    {p.ebayPrice != null ? ` · ${gbp(p.ebayPrice)}` : ""}
+                  </p>
+                )}
+                <p className="mt-1 text-sm text-[var(--text)]">{p.detail}</p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    className={btnPrimaryCls}
+                    disabled={applyProposal.isPending || dismissProposal.isPending}
+                    onClick={() => applyProposal.mutate(p.id)}
+                    aria-label={`Approve this change for ${p.itemName ?? "the item"}`}
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    className={btnCls}
+                    disabled={applyProposal.isPending || dismissProposal.isPending}
+                    onClick={() => dismissProposal.mutate(p.id)}
+                    aria-label={`Dismiss this change for ${p.itemName ?? "the item"}`}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {decided.length > 0 && (
+          <div className="mt-4">
+            <h3 className="text-sm font-semibold text-[var(--text)]">
+              Recently decided
+            </h3>
+            <ul className="mt-2 space-y-1">
+              {decided.map((p) => (
+                <li key={p.id} className="text-sm text-[var(--dim)]">
+                  <span className="font-medium text-[var(--text)]">
+                    {EBAY_KIND_LABELS[p.kind]}
+                  </span>{" "}
+                  — {p.itemName ?? "Unnamed item"}
+                  {p.itemRef ? ` (${p.itemRef})` : ""} ·{" "}
+                  {p.status === "applied" ? "approved & applied" : "dismissed"}
+                  {p.decidedAt ? ` · ${fmtWhen(p.decidedAt)}` : ""}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -2662,14 +4417,39 @@ export function App() {
   const [editing, setEditing] = useState<Item | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [showAddBundle, setShowAddBundle] = useState(false);
+  const [showAddItem, setShowAddItem] = useState(false);
+  const [itemFilter, setItemFilter] = useState<
+    | "all"
+    | "unapproved"
+    | "needs-id"
+    | "needs-price"
+    | "approved"
+    | "ready-to-write"
+    | "no-photos"
+    | "not-on-sheet"
+    | "on-sheet"
+  >("all");
   const [combineTitle, setCombineTitle] = useState("");
   const [combineConfirm, setCombineConfirm] = useState(false);
+  const [showPhotoCheck, setShowPhotoCheck] = useState(false);
+  const [showEbaySync, setShowEbaySync] = useState(false);
   const seededRef = useRef(false);
 
   const data = useQuery({
     queryKey: ["flipping"],
     queryFn: () => api.listItems({}),
   });
+
+  // Pending eBay changes waiting for approval — shown as a count on the
+  // eBay sync button so they're visible without opening the panel. The
+  // panel uses the same query key, so this is one shared fetch.
+  const ebayProposalsQuery = useQuery({
+    queryKey: ["ebayProposals"],
+    queryFn: async () => await api.listEbayProposals({}),
+  });
+  const pendingEbayCount = (
+    ebayProposalsQuery.data?.proposals ?? []
+  ).filter((p) => p.status === "pending").length;
 
   const seed = useMutation({
     mutationFn: async () => await api.seedBoughtBaseline({}),
@@ -2725,7 +4505,7 @@ export function App() {
 
   const all = data.data;
   const counts = useMemo(() => {
-    const c: Record<Stage, number> = { prospects: 0, potential: 0, bought: 0, sold: 0 };
+    const c: Record<Stage, number> = { prospects: 0, potential: 0, bought: 0, uploaded: 0, sold: 0 };
     if (all) for (const i of all.items) if (!i.dropped) c[i.stage] += 1;
     return c;
   }, [all]);
@@ -2735,6 +4515,12 @@ export function App() {
     return all.items
       .filter((i) => i.stage === "bought" && !i.dropped)
       .reduce((sum, i) => sum + (i.joshPrice ?? i.priceMid ?? i.listedPrice ?? 0), 0);
+  }, [all]);
+  const uploadedValue = useMemo(() => {
+    if (!all) return 0;
+    return all.items
+      .filter((i) => i.stage === "uploaded" && !i.dropped)
+      .reduce((sum, i) => sum + (i.listedPrice ?? i.joshPrice ?? i.priceMid ?? 0), 0);
   }, [all]);
   const soldNet = useMemo(() => {
     if (!all) return 0;
@@ -2747,12 +4533,57 @@ export function App() {
     () => (all ? all.items.filter((i) => i.stage === tab) : []),
     [all, tab],
   );
+  // Item filters (Josh, 9 Dec 2026): slice the current tab by approval
+  // state, photos and spreadsheet state, so e.g. everything still
+  // unapproved — or everything ready to write — is one tap away. The
+  // filter applies to both the cards and the spreadsheet view's
+  // "to be uploaded" table; the sheet mirror is split by tab on its own
+  // stock rule (sold → Sold, listed → Uploaded, else Bought).
+  const photoCountByItem = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const p of all?.photos ?? []) {
+      if (p.itemId != null) m.set(p.itemId, (m.get(p.itemId) ?? 0) + 1);
+    }
+    return m;
+  }, [all]);
+  const filteredTabItems = useMemo(
+    () =>
+      tabItems.filter((i) => {
+        switch (itemFilter) {
+          case "unapproved":
+            return !i.idApproved || !i.priceApproved;
+          case "needs-id":
+            return !i.idApproved;
+          case "needs-price":
+            return !i.priceApproved;
+          case "approved":
+            return i.idApproved && i.priceApproved;
+          case "ready-to-write":
+            return (
+              (i.stage === "bought" || i.stage === "uploaded") &&
+              i.idApproved &&
+              i.priceApproved &&
+              i.taxesRow == null &&
+              !i.dropped
+            );
+          case "no-photos":
+            return (photoCountByItem.get(i.id) ?? 0) === 0;
+          case "not-on-sheet":
+            return i.taxesRow == null;
+          case "on-sheet":
+            return i.taxesRow != null;
+          default:
+            return true;
+        }
+      }),
+    [tabItems, itemFilter, photoCountByItem],
+  );
   const tabBundles = useMemo(() => {
     if (!all) return [];
-    const ids = new Set(tabItems.map((i) => i.bundleId).filter((x) => x != null));
+    const ids = new Set(filteredTabItems.map((i) => i.bundleId).filter((x) => x != null));
     return all.bundles.filter((b) => b.stage === tab || ids.has(b.id));
-  }, [all, tabItems, tab]);
-  const looseItems = tabItems.filter((i) => i.bundleId == null);
+  }, [all, filteredTabItems, tab]);
+  const looseItems = filteredTabItems.filter((i) => i.bundleId == null);
   const listingsById = useMemo(
     () => new Map((all?.listings ?? []).map((l) => [l.id, l])),
     [all],
@@ -2771,6 +4602,9 @@ export function App() {
     const it = itemsById.get(id);
     return it && it.stage === tab && !it.dropped;
   });
+  const selectedItems = Array.from(selected)
+    .map((id) => itemsById.get(id))
+    .filter((it): it is Item => it != null && it.stage === tab && !it.dropped);
   const selectedBundleIds = new Set(
     selectedForMerge.map((id) => itemsById.get(id)?.bundleId ?? 0),
   );
@@ -2805,12 +4639,15 @@ export function App() {
                 setTab(s.key);
                 setSelected(new Set());
                 setShowAddBundle(false);
+                setShowAddItem(false);
+                setShowPhotoCheck(false);
               }}
             >
               <span className="block text-sm font-semibold text-[var(--text)]">{s.label}</span>
               <span className="block font-mono text-xs text-[var(--dim)]">
                 {counts[s.key]} items
                 {s.key === "bought" && boughtValue > 0 && ` · ${gbp(boughtValue)} stock`}
+                {s.key === "uploaded" && uploadedValue > 0 && ` · ${gbp(uploadedValue)} listed`}
                 {s.key === "sold" && soldNet !== 0 && ` · ${gbp(soldNet)} net`}
               </span>
             </button>
@@ -2827,8 +4664,11 @@ export function App() {
         {all && (
           <>
             <div className="mb-3 flex flex-wrap gap-2">
-              <button type="button" className={btnPrimaryCls} onClick={() => setShowAddBundle((v) => !v)}>
+              <button type="button" className={btnPrimaryCls} onClick={() => { setShowAddBundle((v) => !v); setShowAddItem(false); }}>
                 Add bundle
+              </button>
+              <button type="button" className={btnCls} onClick={() => { setShowAddItem((v) => !v); setShowAddBundle(false); }}>
+                Add item (no bundle)
               </button>
               <div
                 className="flex overflow-hidden rounded-lg border border-[var(--border)]"
@@ -2860,6 +4700,17 @@ export function App() {
                   Spreadsheet
                 </button>
               </div>
+              <button
+                type="button"
+                className={btnCls}
+                aria-pressed={showEbaySync}
+                onClick={() => setShowEbaySync((v) => !v)}
+              >
+                eBay sync
+                {pendingEbayCount > 0
+                  ? ` (${pendingEbayCount} to approve)`
+                  : ""}
+              </button>
               {unapprovedIds.length > 0 && (
                 <button
                   type="button"
@@ -2887,6 +4738,14 @@ export function App() {
                   >
                     Unapprove selected ({selected.size})
                   </button>
+                  <button
+                    type="button"
+                    className={btnCls}
+                    aria-pressed={showPhotoCheck}
+                    onClick={() => setShowPhotoCheck((v) => !v)}
+                  >
+                    Check from photos ({selectedItems.length})
+                  </button>
                 </>
               )}
             </div>
@@ -2894,6 +4753,57 @@ export function App() {
             {showAddBundle && (
               <AddBundleForm stage={tab} onDone={() => setShowAddBundle(false)} />
             )}
+
+            {showAddItem && (
+              <AddLooseItemForm stage={tab} onDone={() => setShowAddItem(false)} />
+            )}
+
+            {showPhotoCheck && selectedItems.length > 0 && (
+              <PhotoCheckPanel
+                items={selectedItems}
+                onClose={() => setShowPhotoCheck(false)}
+              />
+            )}
+
+            {showEbaySync && (
+              <EbaySyncPanel onClose={() => setShowEbaySync(false)} />
+            )}
+
+            <div className="mb-3 flex flex-wrap items-center gap-2">
+              <label
+                className="text-sm font-medium text-[var(--dim)]"
+                htmlFor="item-filter"
+              >
+                Show
+              </label>
+              <div className="min-w-52 max-w-xs flex-1">
+                <select
+                  id="item-filter"
+                  className={inputCls}
+                  value={itemFilter}
+                  onChange={(e) =>
+                    setItemFilter(e.target.value as typeof itemFilter)
+                  }
+                  aria-label="Filter items in this tab"
+                >
+                  <option value="all">All items</option>
+                  <option value="unapproved">Not fully approved</option>
+                  <option value="needs-id">ID not approved</option>
+                  <option value="needs-price">Price not approved</option>
+                  <option value="approved">ID + price approved</option>
+                  <option value="ready-to-write">
+                    Ready to write to spreadsheet
+                  </option>
+                  <option value="no-photos">No photos yet</option>
+                  <option value="not-on-sheet">Not on spreadsheet yet</option>
+                  <option value="on-sheet">On the spreadsheet</option>
+                </select>
+              </div>
+              <span className="text-sm text-[var(--dim)]">
+                Showing {filteredTabItems.length} of {tabItems.length} in{" "}
+                {STAGES.find((s) => s.key === tab)?.label}
+              </span>
+            </div>
 
             {selectedForMerge.length >= 2 && !combineCrossBundle && (
               <div className="mb-4 rounded-xl border border-[var(--accent)] bg-[var(--surface)] p-3">
@@ -2954,17 +4864,22 @@ export function App() {
             )}
 
             {view === "spreadsheet" ? (
-              <TaxesTable items={tabItems} />
+              <TaxesSpreadsheetSections
+                items={filteredTabItems}
+                allItems={all.items}
+                tab={tab}
+                onEditItem={setEditing}
+              />
             ) : (
               <>
                 {tabBundles.map((b) => (
               <BundleSection
                 key={b.id}
                 bundle={b}
-                items={tabItems.filter((i) => i.bundleId === b.id)}
+                items={filteredTabItems.filter((i) => i.bundleId === b.id)}
                 photos={all.photos}
                 listings={listingsForItems(
-                  tabItems.filter((i) => i.bundleId === b.id),
+                  filteredTabItems.filter((i) => i.bundleId === b.id),
                 )}
                 itemsById={itemsById}
                 listingsById={listingsById}
@@ -2997,6 +4912,14 @@ export function App() {
                 a name alone is enough.
               </p>
             )}
+            {view === "cards" &&
+              tabItems.length > 0 &&
+              filteredTabItems.length === 0 && (
+                <p className="py-6 text-center text-sm text-[var(--dim)]">
+                  No items in this tab match that filter — pick "All items"
+                  above to see everything again.
+                </p>
+              )}
           </>
         )}
       </main>
