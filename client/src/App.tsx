@@ -401,6 +401,8 @@ function ItemEditor({
     protection: n(item.protection),
     vat: n(item.vat),
     soldOn: s(item.soldOn),
+    bundleName: s(item.bundleName),
+    invoice: s(item.invoice),
     taxesRow: n(item.taxesRow),
     ebayListingId: s(item.ebayListingId),
     vintedListingId: s(item.vintedListingId),
@@ -464,6 +466,8 @@ function ItemEditor({
           protection: numOrNull(f.protection),
           vat: numOrNull(f.vat),
           soldOn: f.soldOn || null,
+          bundleName: f.bundleName || null,
+          invoice: f.invoice || null,
           taxesRow: (() => {
             const v = numOrNull(f.taxesRow);
             return v == null ? null : Math.round(v);
@@ -868,6 +872,8 @@ function ItemEditor({
         <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <TextField label="Taxes spreadsheet row" value={f.taxesRow} onChange={set("taxesRow")} />
           <TextField label="Money received date (YYYY-MM-DD)" value={f.payoutDate} onChange={set("payoutDate")} maxLength={10} />
+          <TextField label="Bundle name (spreadsheet column AE — filled in from the bundle when written)" value={f.bundleName} onChange={set("bundleName")} maxLength={500} />
+          <TextField label="Invoice (spreadsheet column AF)" value={f.invoice} onChange={set("invoice")} maxLength={500} />
           <TextField label="eBay listing ID" value={f.ebayListingId} onChange={set("ebayListingId")} maxLength={64} />
           <TextField label="Vinted listing ID" value={f.vintedListingId} onChange={set("vintedListingId")} maxLength={64} />
         </div>
@@ -2819,6 +2825,36 @@ function ItemSheetCells({
           onCommit={(v) => save(item.id, { soldOn: v || null })}
         />
       </td>
+      <td className={tdCls}>
+        <TableTextCell
+          value={s(item.payoutDate)}
+          ariaLabel={`Money received date for ${name}`}
+          maxLength={10}
+          onCommit={(v) => save(item.id, { payoutDate: v || null })}
+        />
+      </td>
+      <td className={tdCls}>
+        {item.bundleId != null ? (
+          <span className="block min-w-32 px-1 py-1.5 text-sm text-[var(--text)]">
+            {s(item.bundleName) || "—"}
+          </span>
+        ) : (
+          <TableTextCell
+            value={s(item.bundleName)}
+            ariaLabel={`Bundle name for ${name}`}
+            maxLength={500}
+            onCommit={(v) => save(item.id, { bundleName: v || null })}
+          />
+        )}
+      </td>
+      <td className={tdCls}>
+        <TableTextCell
+          value={s(item.invoice)}
+          ariaLabel={`Invoice for ${name}`}
+          maxLength={500}
+          onCommit={(v) => save(item.id, { invoice: v || null })}
+        />
+      </td>
     </>
   );
 }
@@ -2877,6 +2913,9 @@ function TaxesTable({
               <th scope="col" className={thHeadCls}>VAT</th>
               <th scope="col" className={thHeadCls}>Total</th>
               <th scope="col" className={thHeadCls}>Sold On</th>
+              <th scope="col" className={thHeadCls}>Money Received Date</th>
+              <th scope="col" className={thHeadCls}>Bundle Name</th>
+              <th scope="col" className={thHeadCls}>Invoice</th>
               <th scope="col" className={thHeadCls}>ID approved</th>
               <th scope="col" className={thHeadCls}>Price approved</th>
               <th scope="col" className={thHeadCls}>Taxes row</th>
@@ -2986,7 +3025,7 @@ function TaxesTable({
             {items.length === 0 && (
               <tr>
                 <td
-                  colSpan={36}
+                  colSpan={39}
                   className="px-3 py-6 text-center text-sm text-[var(--dim)]"
                 >
                   {emptyText}
@@ -3083,6 +3122,9 @@ function SheetMirrorTable({
     { label: "VAT", get: (r) => r.vat },
     { label: "Total", get: (r) => r.total },
     { label: "Sold On", get: (r) => r.soldOn },
+    { label: "Money Received Date", get: (r) => r.moneyReceivedDate },
+    { label: "Bundle Name", get: (r) => r.bundleName },
+    { label: "Invoice", get: (r) => r.invoice },
   ];
   return (
     <div className="mb-5">

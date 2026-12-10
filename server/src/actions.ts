@@ -31,7 +31,7 @@ const draftStateEnum = z.enum(["not_sent", "queued", "draft_uploaded"]);
 // rather than hunting for it by name each time.
 const TAXES_SPREADSHEET_ID = "1LA5cPW1NrcsvHfMA0D-ePfUJsGlP038Fax55LAx5as8";
 
-// The Listings tab's columns, in sheet order (A..AC). The sync task hands
+// The Listings tab's columns, in sheet order (A..AF). The sync task hands
 // the app the raw values grid from the Sheets read (as a file, so no cell
 // is ever retyped by hand) and the server maps each row positionally onto
 // these fields.
@@ -65,6 +65,9 @@ const taxesSheetColumns = [
   "vat",
   "total",
   "soldOn",
+  "moneyReceivedDate",
+  "bundleName",
+  "invoice",
 ] as const;
 
 type TaxesSheetColumn = (typeof taxesSheetColumns)[number];
@@ -361,6 +364,30 @@ async function saveTaxesSyncResult(
       saleChanged = true;
       notes.push(`VAT ${gbpText(sheetVat)}`);
     }
+    // AD–AF (10 Dec 2026): money received date, bundle name, invoice.
+    // A blank sheet cell never clears an app value, as everywhere here.
+    const sheetMoneyReceived = parseSheetDate(row.moneyReceivedDate);
+    if (sheetMoneyReceived != null && sheetMoneyReceived !== item.payoutDate) {
+      patch.payoutDate = sheetMoneyReceived;
+      saleChanged = true;
+      notes.push(`money received ${sheetMoneyReceived}`);
+    }
+    // The bundle name is stored on the item only when it has no bundle
+    // of its own — for a bundled item the bundle's title is the name.
+    const sheetBundleName = sheetText(row.bundleName);
+    if (
+      sheetBundleName != null &&
+      item.bundleId == null &&
+      sheetBundleName !== item.bundleName
+    ) {
+      patch.bundleName = sheetBundleName;
+      notes.push(`bundle name ${sheetBundleName}`);
+    }
+    const sheetInvoice = sheetText(row.invoice);
+    if (sheetInvoice != null && sheetInvoice !== item.invoice) {
+      patch.invoice = sheetInvoice;
+      notes.push(`invoice ${sheetInvoice}`);
+    }
     // Pull the sheet-generated titles and descriptions back in (Josh,
     // 9 Dec 2026): the app doesn't populate those itself — when an
     // item is written to the spreadsheet only its own columns are
@@ -543,6 +570,9 @@ async function saveTaxesSyncResult(
         vat: r.vat ?? null,
         total: r.total ?? null,
         soldOn: r.soldOn ?? null,
+        moneyReceivedDate: r.moneyReceivedDate ?? null,
+        bundleName: r.bundleName ?? null,
+        invoice: r.invoice ?? null,
         syncedAt: now,
       });
     }
@@ -973,7 +1003,7 @@ function extractRowFormulas(
   return out;
 }
 
-// The formula columns, by index into taxesSheetColumns / A..AC:
+// The formula columns, by index into taxesSheetColumns / A..AF:
 // L eBay Title (11), M eBay Description (12), N Vinted Title (13),
 // O Vinted Description (14), R Days Since Listing (17), AB Total (27).
 const FORMULA_COLUMNS = [11, 12, 13, 14, 17, 27] as const;
@@ -1012,6 +1042,8 @@ const itemOut = z.object({
   vat: z.number().nullable(),
   total: z.number().nullable(),
   soldOn: z.string().nullable(),
+  bundleName: z.string().nullable(),
+  invoice: z.string().nullable(),
   taxesRow: z.number().nullable(),
   taxesSyncedAt: z.string().nullable(),
   ebayListingId: z.string().nullable(),
@@ -1437,6 +1469,7 @@ async function toItemOut(
   ctx: Ctx,
   row: ItemRow,
   photoUrlsByItem: Map<number, string[]>,
+  bundleTitleById?: Map<number, string>,
 ) {
   let referenceUrl: string | null = row.referenceImageUrl;
   if (row.referenceBlobKey) {
@@ -1483,6 +1516,14 @@ async function toItemOut(
     vat: row.vat,
     total,
     soldOn: row.soldOn,
+    // Column AE: the bundle's title for bundled items, otherwise the
+    // bundle name stored on the item itself (e.g. brought in from the
+    // spreadsheet). This is what "Write to spreadsheet" fills in.
+    bundleName:
+      row.bundleId != null
+        ? (bundleTitleById?.get(row.bundleId) ?? row.bundleName)
+        : row.bundleName,
+    invoice: row.invoice,
     taxesRow: row.taxesRow,
     taxesSyncedAt: row.taxesSyncedAt ? row.taxesSyncedAt.toISOString() : null,
     ebayListingId: row.ebayListingId,
@@ -1928,8 +1969,33 @@ async function mergeItemRows(
 // and regenerate the eBay/Vinted titles and descriptions from these
 // columns. Shared by writeItemToSpreadsheet's bulk counterpart,
 // updateToSpreadsheet.
+// The bundle name (Listings column AE) for an item: its bundle's
+// title when it belongs to a bundle, otherwise the bundle name stored
+// on the item itself (brought in from the spreadsheet, or typed in).
+function effectiveBundleName(
+  item: ItemRow,
+  bundleTitleById?: Map<number, string>,
+): string {
+  if (item.bundleId != null) {
+    const title = bundleTitleById?.get(item.bundleId);
+    if (title != null && title.trim() !== "") return title.trim();
+  }
+  return (item.bundleName ?? "").trim();
+}
+
+async function bundleTitleMap(
+  ctx: Ctx,
+): Promise<Map<number, string>> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({ id: schema.bundles.id, title: schema.bundles.title })
+    .from(schema.bundles);
+  return new Map(rows.map((b) => [b.id, b.title] as const));
+}
+
 function itemToSheetValues(
   item: ItemRow,
+  bundleName = "",
 ): (string | number | boolean | null)[] {
   const cell = (v: string | null | undefined) => (v ?? "").trim();
   const price = effectivePrice(item);
@@ -1963,6 +2029,10 @@ function itemToSheetValues(
     item.vat ?? "",
     null,
     cell(item.soldOn),
+    // AD Money Received Date, AE Bundle Name, AF Invoice (10 Dec 2026).
+    item.payoutDate ?? "",
+    bundleName,
+    cell(item.invoice),
   ];
 }
 
@@ -1997,6 +2067,7 @@ function sheetNumEq(
 function itemDiffersFromSheet(
   item: ItemRow,
   mirror: typeof schema.taxesSheetRows.$inferSelect,
+  bundleName = "",
 ): boolean {
   // A field the app holds nothing for never counts as a change on its
   // own: the sheet is where those values live until the sync brings
@@ -2054,6 +2125,13 @@ function itemDiffersFromSheet(
   if (numDiffers(mirror.protection, item.protection)) return true;
   if (numDiffers(mirror.vat, item.vat)) return true;
   if (textDiffers(mirror.soldOn, item.soldOn)) return true;
+  // AD–AF: money received date (the item's payout date), bundle name
+  // (AE — the push must fill it in, so a blank or stale sheet value
+  // counts as a change to push) and invoice.
+  if (dateDiffers(mirror.moneyReceivedDate, item.payoutDate)) return true;
+  if (bundleName !== "" && !sheetTextEq(mirror.bundleName, bundleName))
+    return true;
+  if (textDiffers(mirror.invoice, item.invoice)) return true;
   return false;
 }
 
@@ -2495,9 +2573,12 @@ export const Actions = {
         }
       }
 
+      const bundleTitleById = new Map(
+        bundleRows.map((b) => [b.id, b.title] as const),
+      );
       const items = [];
       for (const row of itemRows) {
-        items.push(await toItemOut(ctx, row, photoUrlsByItem));
+        items.push(await toItemOut(ctx, row, photoUrlsByItem, bundleTitleById));
       }
 
       return {
@@ -2849,6 +2930,8 @@ export const Actions = {
         protection: z.number().min(0).max(100000).nullable().optional(),
         vat: z.number().min(0).max(100000).nullable().optional(),
         soldOn: z.string().max(120).nullable().optional(),
+        bundleName: z.string().max(500).nullable().optional(),
+        invoice: z.string().max(500).nullable().optional(),
         taxesRow: z.number().int().min(1).max(100000).nullable().optional(),
         ebayListingId: z.string().max(64).nullable().optional(),
         vintedListingId: z.string().max(64).nullable().optional(),
@@ -3906,7 +3989,7 @@ export const Actions = {
 
   writeItemToSpreadsheet: defineAction({
     description:
-      "Writes ONE Bought or Uploaded item to the Taxes spreadsheet's Listings tab, on Josh's confirmed write rules (9 Dec 2026): the item is written only when Josh has approved both its identification and its price, its manufacturer and brand (filled in from Muse's identification) are present, and it has no Taxes row recorded yet — an item is never written twice. The row goes in the first blank row above the sheet's Total row, or in a fresh row inserted just before Total (which pushes Total down); only the item's own columns are written — the sheet's formula columns (eBay/Vinted titles and descriptions, Days Since Listing, Total) are left to the sheet, inheriting the row above or copied from a template row when needed. After writing, the row is read back and the sheet-generated eBay title/description and Vinted title/description are stored on the item (marked as the sheet's wording, not auto-regenerated), the Taxes row number and sync time are recorded, and the app's mirror of the sheet is updated to match. All gate checks run before anything touches the spreadsheet; once the row is written its number is recorded even if the copy read-back fails, so a retry can never duplicate the row.",
+      "Writes ONE Bought or Uploaded item to the Taxes spreadsheet's Listings tab, on Josh's confirmed write rules (9 Dec 2026): the item is written only when Josh has approved both its identification and its price, its manufacturer and brand (filled in from Muse's identification) are present, and it has no Taxes row recorded yet — an item is never written twice. The row goes in the first blank row above the sheet's Total row, or in a fresh row inserted just before Total (which pushes Total down); only the item's own columns are written — the sheet's formula columns (eBay/Vinted titles and descriptions, Days Since Listing, Total) are left to the sheet, inheriting the row above or copied from a template row when needed. After writing, the row is read back and the sheet-generated eBay title/description and Vinted title/description are stored on the item (marked as the sheet's wording, not auto-regenerated), the bundle name (the item's bundle title) is written to column AE alongside the money-received date (AD) and invoice (AF), the Taxes row number and sync time are recorded, and the app's mirror of the sheet is updated to match. All gate checks run before anything touches the spreadsheet; once the row is written its number is recorded even if the copy read-back fails, so a retry can never duplicate the row.",
     request: z.object({ itemId: z.number().int().positive() }),
     response: z.object({
       ok: z.boolean(),
@@ -3991,7 +4074,7 @@ export const Actions = {
           Privileged.readTaxesListings,
           {
             spreadsheetId: TAXES_SPREADSHEET_ID,
-            range: "Listings!A1:AC2000",
+            range: "Listings!A1:AF2000",
           },
         );
         const grid = parseTaxesGrid(json);
@@ -4035,7 +4118,7 @@ export const Actions = {
               Privileged.readTaxesRowFormulas,
               {
                 spreadsheetId: TAXES_SPREADSHEET_ID,
-                range: `Listings!A${templateRow}:AC${templateRow}`,
+                range: `Listings!A${templateRow}:AF${templateRow}`,
               },
             );
             templateFormulas = extractRowFormulas(f.json);
@@ -4052,6 +4135,12 @@ export const Actions = {
       // The item's own columns only: formula columns (L, M, N, O, R, AB)
       // are null, which the Sheets API skips, leaving the sheet's own
       // formulas (inherited on an inserted row) untouched.
+      // Column AE gets the bundle name (Josh, 10 Dec 2026): the item's
+      // bundle title, or the bundle name stored on the item itself.
+      const bundleNameForWrite = effectiveBundleName(
+        item,
+        await bundleTitleMap(ctx),
+      );
       const cell = (v: string | null | undefined) => (v ?? "").trim();
       const values: (string | number | boolean | null)[][] = [
         [
@@ -4084,12 +4173,16 @@ export const Actions = {
           "",
           null,
           cell(item.soldOn),
+          // AD Money Received Date, AE Bundle Name, AF Invoice.
+          item.payoutDate ?? "",
+          bundleNameForWrite,
+          cell(item.invoice),
         ],
       ];
       try {
         await ctx.executePrivileged(Privileged.writeTaxesListingsValues, {
           spreadsheetId: TAXES_SPREADSHEET_ID,
-          range: `Listings!A${target}:AC${target}`,
+          range: `Listings!A${target}:AF${target}`,
           valuesJson: JSON.stringify(values),
         });
       } catch (e) {
@@ -4145,7 +4238,7 @@ export const Actions = {
           Privileged.readTaxesListings,
           {
             spreadsheetId: TAXES_SPREADSHEET_ID,
-            range: `Listings!A${target}:AC${target}`,
+            range: `Listings!A${target}:AF${target}`,
           },
         );
         return parseTaxesGrid(json, target).get(target) ?? [];
@@ -4168,7 +4261,7 @@ export const Actions = {
         // formulas): write the template row's formulas, retargeted at
         // this row, then read back again.
         const formulaRow: (string | number | boolean | null)[] = Array.from(
-          { length: 29 },
+          { length: 32 },
           () => null,
         );
         let any = false;
@@ -4183,7 +4276,7 @@ export const Actions = {
           try {
             await ctx.executePrivileged(Privileged.writeTaxesListingsValues, {
               spreadsheetId: TAXES_SPREADSHEET_ID,
-              range: `Listings!A${target}:AC${target}`,
+              range: `Listings!A${target}:AF${target}`,
               valuesJson: JSON.stringify([formulaRow]),
             });
             cells = await readRow();
@@ -4262,6 +4355,9 @@ export const Actions = {
           vat: sheetRow.vat ?? null,
           total: sheetRow.total ?? null,
           soldOn: sheetRow.soldOn ?? null,
+          moneyReceivedDate: sheetRow.moneyReceivedDate ?? null,
+          bundleName: sheetRow.bundleName ?? null,
+          invoice: sheetRow.invoice ?? null,
           syncedAt: now,
         });
       }
@@ -4334,6 +4430,8 @@ export const Actions = {
         .orderBy(asc(schema.items.id));
       const mirrorRows = await db.select().from(schema.taxesSheetRows);
       const mirrorByRow = new Map(mirrorRows.map((m) => [m.row, m]));
+      // Bundle titles for column AE (Bundle Name) on every write.
+      const bundleTitles = await bundleTitleMap(ctx);
 
       // Read the sheet once, up front: if it can't be read, nothing is
       // written at all.
@@ -4344,7 +4442,7 @@ export const Actions = {
           Privileged.readTaxesListings,
           {
             spreadsheetId: TAXES_SPREADSHEET_ID,
-            range: "Listings!A1:AC2000",
+            range: "Listings!A1:AF2000",
           },
         );
         grid = parseTaxesGrid(json);
@@ -4379,7 +4477,7 @@ export const Actions = {
             Privileged.readTaxesListings,
             {
               spreadsheetId: TAXES_SPREADSHEET_ID,
-              range: `Listings!A${row}:AC${row}`,
+              range: `Listings!A${row}:AF${row}`,
             },
           );
           return parseTaxesGrid(json, row).get(row) ?? [];
@@ -4451,6 +4549,9 @@ export const Actions = {
           vat: sheetRow.vat ?? null,
           total: sheetRow.total ?? null,
           soldOn: sheetRow.soldOn ?? null,
+          moneyReceivedDate: sheetRow.moneyReceivedDate ?? null,
+          bundleName: sheetRow.bundleName ?? null,
+          invoice: sheetRow.invoice ?? null,
           syncedAt: now,
         });
       };
@@ -4470,15 +4571,19 @@ export const Actions = {
           result.unchangedCount += 1;
           continue;
         }
-        if (!itemDiffersFromSheet(item, mirror)) {
+        if (
+          !itemDiffersFromSheet(item, mirror, effectiveBundleName(item, bundleTitles))
+        ) {
           result.unchangedCount += 1;
           continue;
         }
         try {
           await ctx.executePrivileged(Privileged.writeTaxesListingsValues, {
             spreadsheetId: TAXES_SPREADSHEET_ID,
-            range: `Listings!A${row}:AC${row}`,
-            valuesJson: JSON.stringify([itemToSheetValues(item)]),
+            range: `Listings!A${row}:AF${row}`,
+            valuesJson: JSON.stringify([
+              itemToSheetValues(item, effectiveBundleName(item, bundleTitles)),
+            ]),
           });
         } catch (e) {
           result.skipped.push({
@@ -4521,7 +4626,7 @@ export const Actions = {
         try {
           const f = await ctx.executePrivileged(Privileged.readTaxesRowFormulas, {
             spreadsheetId: TAXES_SPREADSHEET_ID,
-            range: `Listings!A${templateRow}:AC${templateRow}`,
+            range: `Listings!A${templateRow}:AF${templateRow}`,
           });
           templateFormulas = extractRowFormulas(f.json);
         } catch {
@@ -4624,8 +4729,10 @@ export const Actions = {
         try {
           await ctx.executePrivileged(Privileged.writeTaxesListingsValues, {
             spreadsheetId: TAXES_SPREADSHEET_ID,
-            range: `Listings!A${target}:AC${target}`,
-            valuesJson: JSON.stringify([itemToSheetValues(item)]),
+            range: `Listings!A${target}:AF${target}`,
+            valuesJson: JSON.stringify([
+              itemToSheetValues(item, effectiveBundleName(item, bundleTitles)),
+            ]),
           });
         } catch (e) {
           result.skipped.push({
@@ -4646,7 +4753,9 @@ export const Actions = {
           .where(eq(schema.items.id, item.id));
         grid.set(
           target,
-          itemToSheetValues(item).map((v) => (v == null ? "" : String(v))),
+          itemToSheetValues(item, effectiveBundleName(item, bundleTitles)).map(
+            (v) => (v == null ? "" : String(v)),
+          ),
         );
         // If the new row generated no copy of its own, copy the template
         // row's formulas onto it (retargeted) — same fallback as the
@@ -4659,7 +4768,7 @@ export const Actions = {
           templateRow !== target
         ) {
           const formulaRow: (string | number | boolean | null)[] = Array.from(
-            { length: 29 },
+            { length: 32 },
             () => null,
           );
           let any = false;
@@ -4676,7 +4785,7 @@ export const Actions = {
                 Privileged.writeTaxesListingsValues,
                 {
                   spreadsheetId: TAXES_SPREADSHEET_ID,
-                  range: `Listings!A${target}:AC${target}`,
+                  range: `Listings!A${target}:AF${target}`,
                   valuesJson: JSON.stringify([formulaRow]),
                 },
               );
@@ -4726,7 +4835,7 @@ export const Actions = {
             Privileged.readTaxesListings,
             {
               spreadsheetId: TAXES_SPREADSHEET_ID,
-              range: "Listings!A1:AC2000",
+              range: "Listings!A1:AF2000",
             },
           );
           const rows = parseTaxesSheetValues(json);
@@ -4782,6 +4891,9 @@ export const Actions = {
             vat: z.string().max(200).nullable().optional(),
             total: z.string().max(200).nullable().optional(),
             soldOn: z.string().max(2000).nullable().optional(),
+            moneyReceivedDate: z.string().max(200).nullable().optional(),
+            bundleName: z.string().max(2000).nullable().optional(),
+            invoice: z.string().max(2000).nullable().optional(),
           }),
         )
         .max(5000)
@@ -4865,6 +4977,9 @@ export const Actions = {
           vat: z.string().nullable(),
           total: z.string().nullable(),
           soldOn: z.string().nullable(),
+          moneyReceivedDate: z.string().nullable(),
+          bundleName: z.string().nullable(),
+          invoice: z.string().nullable(),
         }),
       ),
     }),
@@ -4915,6 +5030,9 @@ export const Actions = {
           vat: r.vat,
           total: r.total,
           soldOn: r.soldOn,
+          moneyReceivedDate: r.moneyReceivedDate,
+          bundleName: r.bundleName,
+          invoice: r.invoice,
         })),
       };
     },
@@ -5974,6 +6092,9 @@ async function importOneSheetRow(
       protection: price(m.protection),
       vat: price(m.vat),
       soldOn: text(m.soldOn),
+      payoutDate: parseSheetDate(m.moneyReceivedDate),
+      bundleName: text(m.bundleName),
+      invoice: text(m.invoice),
       stage,
       listedState: sold
         ? "ended"

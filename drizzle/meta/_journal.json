@@ -50,6 +50,13 @@
       "when": 1796850893716,
       "tag": "0007_ebay_sync_settings_and_proposals",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796899915390,
+      "tag": "0008_add_bundle_name_money_received_invoice_columns",
+      "breakpoints": true
     }
   ]
 }

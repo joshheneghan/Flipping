@@ -80,6 +80,13 @@ export const items = sqliteTable("items", {
   protection: real("protection"),
   vat: real("vat"),
   soldOn: text("sold_on"), // Ebay | Vinted | In Person | other free text
+  // Taxes Listings AD–AF (added 10 Dec 2026): the money-received date
+  // lives on payoutDate below; bundleName is the bundle name for items
+  // with no bundle (for bundled items the bundle's title wins — it is
+  // what gets written to column AE); invoice is the sheet's Invoice
+  // column (AF), free text.
+  bundleName: text("bundle_name"),
+  invoice: text("invoice"),
   // Sync links for the later Taxes / eBay / Vinted passes. These are only
   // ever recorded, never written out by the app itself yet: the Taxes
   // Listings row this item maps to, when it was last synced there, the
@@ -223,6 +230,9 @@ export const taxesSheetRows = sqliteTable("taxes_sheet_rows", {
   vat: text("vat"),
   total: text("total"),
   soldOn: text("sold_on"),
+  moneyReceivedDate: text("money_received_date"),
+  bundleName: text("bundle_name"),
+  invoice: text("invoice"),
   syncedAt: integer("synced_at", { mode: "timestamp_ms" }).notNull(),
 });
 
