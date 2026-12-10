@@ -2140,25 +2140,34 @@ function itemDiffersFromSheet(
 // (https://v27-ebay-backend.netlify.app), a small Netlify Functions site
 // that holds the Vault 27 eBay connection: it mints eBay access tokens
 // server-side from the refresh token it stores encrypted, and exposes
-// only three allowlisted read actions (health / offers / orders) behind
+// only allowlisted read actions (health / listings / orders) behind
 // a bearer API key. Josh enters the backend URL and that key in the
 // app's eBay settings; both are stored server-side in app_settings and
 // the key is never sent back to the client (actions report only whether
 // one is saved) and never logged.
 //
-// A check pulls every offer and order from the backend and works out
-// what changed on eBay: offers say which listings are live (→ Uploaded)
-// or ended, orders say what sold (→ Sold). Matches are stored as
-// proposals and NOTHING on an item changes until Josh approves the
-// proposal. Matching is deliberately strict — the Taxes sync's false
-// matches taught that lesson: a title on its own never matches. An
-// offer matches only by a shared eBay listing ID or by the listing's
-// SKU being the item's FLIP- reference (offers carry no title at all);
-// an order line matches by listing ID, by SKU, or by title AND price
-// agreeing (for an auction, whose sold price can legitimately differ
-// from the listed price, title agreement plus the item already being
-// marked live on eBay). Each eBay record claims at most one item and
-// each item is claimed once per check, strongest basis first.
+// A check pulls every live listing and order from the backend and
+// works out what changed on eBay: listings say which items are live
+// (→ Uploaded) or ended, orders say what sold (→ Sold). The backend's
+// "listings" action is what makes this possible: eBay's offers call
+// requires a SKU and cannot list all offers (the failure Josh hit on
+// 10 Dec 2026), so the backend enumerates the seller's inventory SKUs,
+// reads the offers for each, and merges in the Trading API's active
+// listings — one call here returns every live listing, with a warnings
+// list when one of its two sources couldn't be read. Matches are
+// stored as proposals and NOTHING on an item changes until Josh
+// approves the proposal. Matching is deliberately strict — the Taxes
+// sync's false matches taught that lesson: a title on its own never
+// matches. A listing matches by a shared eBay listing ID, by the
+// listing's SKU being the item's FLIP- reference, or by title AND
+// price both agreeing; an order line matches by listing ID, by SKU,
+// or by title AND price agreeing (for an auction, whose sold price can
+// legitimately differ from the listed price, title agreement plus the
+// item already being marked live on eBay). Each eBay record claims at
+// most one item and each item is claimed once per check, strongest
+// basis first. A listing or order read failing never fails the whole
+// check when the other half came through — the failure is reported as
+// a warning alongside the half that worked.
 // ---------------------------------------------------------------------------
 
 const EBAY_BACKEND_URL_KEY = "ebay_backend_url";
@@ -2241,20 +2250,25 @@ function isoDatePart(v: unknown): string | null {
   return m ? (m[1] ?? null) : null;
 }
 
+// `code` carries the backend's own machine-readable error string (e.g.
+// "action_not_allowed") when it sent one, so callers can recognise a
+// specific refusal — an older backend build that doesn't know the
+// "listings" action yet — without parsing the human-readable message.
 type EbayCallResult =
   | { ok: true; data: unknown }
-  | { ok: false; error: string };
+  | { ok: false; error: string; code: string | null };
 
 async function callEbayBackend(
   ctx: Ctx,
   settings: EbaySettings,
-  action: "health" | "offers" | "orders",
+  action: "health" | "listings" | "offers" | "orders",
   limit: number,
   offset: number,
 ): Promise<EbayCallResult> {
   if (!settings.apiKey) {
     return {
       ok: false,
+      code: null,
       error:
         "No eBay backend API key is saved in the app yet — add it in the eBay sync settings first.",
     };
@@ -2271,6 +2285,7 @@ async function callEbayBackend(
   } catch (e) {
     return {
       ok: false,
+      code: null,
       error:
         e instanceof Error && e.message.trim() !== ""
           ? e.message
@@ -2287,6 +2302,7 @@ async function callEbayBackend(
   if (res.status === 401) {
     return {
       ok: false,
+      code: strField(rec, "error"),
       error:
         "The eBay backend refused the API key saved in the app — it doesn't match the APP_API_KEY set on the backend. Re-enter the key in the eBay sync settings.",
     };
@@ -2294,6 +2310,7 @@ async function callEbayBackend(
   if (res.status === 403) {
     return {
       ok: false,
+      code: strField(rec, "error"),
       error:
         "The eBay backend refused the request — its ALLOWED_ORIGIN setting doesn't cover calls from this app.",
     };
@@ -2301,6 +2318,7 @@ async function callEbayBackend(
   if (res.status === 429) {
     return {
       ok: false,
+      code: strField(rec, "error"),
       error:
         "The eBay backend is rate-limiting requests — wait a minute and try again.",
     };
@@ -2309,6 +2327,7 @@ async function callEbayBackend(
     const msg = strField(rec, "error");
     return {
       ok: false,
+      code: msg,
       error: msg
         ? `The eBay backend said: ${msg}`
         : `The eBay backend returned an unexpected response (HTTP ${res.status}).`,
@@ -2317,12 +2336,19 @@ async function callEbayBackend(
   return { ok: true, data: rec.data };
 }
 
+// One live listing as the backend's "listings" action returns it: an
+// Inventory API offer and/or a Trading API active listing, normalised
+// and merged server-side. `title` comes from the inventory record or
+// the Trading listing (raw eBay offers carry none); `format` is the
+// Trading listing type when known.
 type EbayOffer = {
   sku: string | null;
+  title: string | null;
   listingId: string | null;
   legacyItemId: string | null;
   status: string | null;
   listingStatus: string | null;
+  format: string | null;
   price: number | null;
   startDate: string | null;
 };
@@ -2338,10 +2364,13 @@ function parseEbayOffers(data: unknown): { offers: EbayOffer[]; total: number } 
     const pricing = asRecord(o.pricingSummary);
     offers.push({
       sku: strField(o, "sku"),
-      listingId: strField(listing, "listingId"),
+      title: strField(o, "title"),
+      listingId: strField(o, "listingId") ?? strField(listing, "listingId"),
       legacyItemId: strField(o, "legacyItemId"),
       status: strField(o, "status"),
-      listingStatus: strField(listing, "listingStatus"),
+      listingStatus:
+        strField(o, "listingStatus") ?? strField(listing, "listingStatus"),
+      format: strField(o, "format"),
       price: moneyValue(pricing?.price),
       startDate:
         isoDatePart(o.listingStartDate) ?? isoDatePart(listing?.listingStartDate),
@@ -2349,6 +2378,14 @@ function parseEbayOffers(data: unknown): { offers: EbayOffer[]; total: number } 
   }
   const total = typeof rec?.total === "number" ? rec.total : offers.length;
   return { offers, total };
+}
+
+function parseEbayWarnings(data: unknown): string[] {
+  const rec = asRecord(data);
+  const arr = Array.isArray(rec?.warnings) ? rec.warnings : [];
+  return arr.filter(
+    (w): w is string => typeof w === "string" && w.trim() !== "",
+  );
 }
 
 type EbayOrderLine = {
@@ -2400,19 +2437,24 @@ function parseEbayOrderLines(data: unknown): {
 
 const EBAY_PAGE = 50;
 
-async function fetchAllEbayOffers(
+// Live listings come from ONE "listings" call: the backend does the
+// enumeration itself (inventory SKUs → offers per SKU, plus Trading
+// active listings, merged), so there is nothing to page here — the
+// limit/offset arguments are ignored by the backend for this action.
+// The backend's own warnings (one of its two sources unreadable, a
+// collection bound hit) travel back with the listings: they qualify
+// the read, they don't fail it.
+async function fetchEbayListings(
   ctx: Ctx,
   settings: EbaySettings,
-): Promise<{ ok: true; offers: EbayOffer[] } | { ok: false; error: string }> {
-  const out: EbayOffer[] = [];
-  for (let offset = 0; offset <= 10000; offset += EBAY_PAGE) {
-    const r = await callEbayBackend(ctx, settings, "offers", EBAY_PAGE, offset);
-    if (!r.ok) return r;
-    const { offers, total } = parseEbayOffers(r.data);
-    out.push(...offers);
-    if (offers.length < EBAY_PAGE || out.length >= total) break;
-  }
-  return { ok: true, offers: out };
+): Promise<
+  | { ok: true; offers: EbayOffer[]; warnings: string[] }
+  | { ok: false; error: string; code: string | null }
+> {
+  const r = await callEbayBackend(ctx, settings, "listings", EBAY_PAGE, 0);
+  if (!r.ok) return r;
+  const { offers } = parseEbayOffers(r.data);
+  return { ok: true, offers, warnings: parseEbayWarnings(r.data) };
 }
 
 async function fetchAllEbayOrderLines(
@@ -2440,7 +2482,8 @@ function normaliseEbayTitle(s: string | null | undefined): string {
     .trim();
 }
 
-// The titles an eBay order line could plausibly carry for this item: the
+// The titles an eBay listing or order line could plausibly carry for
+// this item: the
 // eBay title recorded on the item, its raw name, and Character + Series.
 // Used only together with a second signal (price agreement, or the item
 // already being live for an auction) — never on its own.
@@ -5456,26 +5499,27 @@ Return one result per item, keyed by its FLIP reference exactly as listed.`;
 
   syncEbay: defineAction({
     description:
-      "Checks eBay for changes, read-only, through Josh's V27 backend: pulls every published offer and every order line, matches them to app items (by recorded eBay listing ID, by the listing SKU being the item's FLIP- reference, or — orders only — by title plus a second agreeing signal: the price for a fixed-price sale, or the item already being live for an auction; a title alone never matches), and stores each confident match as a proposal for Josh to approve — live offers propose marking the item live on eBay and moving it to Uploaded, ended offers propose marking the listing ended, orders propose recording the sale and moving the item to Sold. Nothing on any item changes during the check itself, nothing is written to eBay, and eBay listings/orders with no confident match are only counted, never guessed at. Dismissed or already-applied proposals are not proposed again.",
+      "Checks eBay for changes, read-only, through Josh's V27 backend: pulls every live listing (one backend call — the backend enumerates inventory SKUs and reads offers per SKU, merged with the Trading API's active listings, because eBay's offers call cannot list all offers without a SKU) and every order line, matches them to app items (by recorded eBay listing ID, by the listing SKU being the item's FLIP- reference, or by title plus the price agreeing — for an auction order, title agreement plus the item already being live; a title alone never matches), and stores each confident match as a proposal for Josh to approve — live listings propose marking the item live on eBay and moving it to Uploaded, ended listings propose marking the listing ended, orders propose recording the sale and moving the item to Sold. If one half of the check fails (live listings or orders) the other half still runs and its proposals are still made; the failure is reported in the response's warning field, and the whole check only fails when both halves fail or no API key is saved. A backend that rejects the listings action as not allowed is the older backend build still deployed — the warning says it needs redeploying with the updated zip; the saved API key is never asked for again. Nothing on any item changes during the check itself, nothing is written to eBay, and eBay listings/orders with no confident match are only counted, never guessed at. Dismissed or already-applied proposals are not proposed again.",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
       error: z.string().nullable(),
-      offersSeen: z.number(),
+      warning: z.string().nullable(),
+      listingsSeen: z.number(),
       ordersSeen: z.number(),
       newProposals: z.number(),
       alreadyRecorded: z.number(),
-      unmatchedOffers: z.number(),
+      unmatchedListings: z.number(),
       unmatchedOrders: z.number(),
     }),
     privileged: [Privileged.callEbayBackend],
     async handler(ctx) {
       const empty = {
-        offersSeen: 0,
+        listingsSeen: 0,
         ordersSeen: 0,
         newProposals: 0,
         alreadyRecorded: 0,
-        unmatchedOffers: 0,
+        unmatchedListings: 0,
         unmatchedOrders: 0,
       };
       const settings = await ebaySettings(ctx);
@@ -5484,20 +5528,51 @@ Return one result per item, keyed by its FLIP reference exactly as listed.`;
           ok: false,
           error:
             "No eBay backend API key is saved in the app yet — add it in the eBay sync settings below, then check eBay again.",
+          warning: null,
           ...empty,
         };
       }
-      const offersRes = await fetchAllEbayOffers(ctx, settings);
-      if (!offersRes.ok) return { ok: false, error: offersRes.error, ...empty };
+      // The two halves are independent: a listings failure must not
+      // cost the order proposals, and vice versa. Only both failing
+      // (or no key, above) fails the check outright.
+      const listingsRes = await fetchEbayListings(ctx, settings);
       const ordersRes = await fetchAllEbayOrderLines(ctx, settings);
-      if (!ordersRes.ok) {
+      if (!listingsRes.ok && !ordersRes.ok) {
+        const listingsPart =
+          listingsRes.code === "action_not_allowed"
+            ? "Live listings: the V27 eBay backend needs redeploying with the updated zip before it can check live listings (the copy running now doesn't know how to list them) — your saved API key is fine as it is."
+            : `Live listings: ${listingsRes.error}`;
         return {
           ok: false,
-          error: ordersRes.error,
+          error: `${listingsPart} Orders: ${ordersRes.error}`,
+          warning: null,
           ...empty,
-          offersSeen: offersRes.offers.length,
         };
       }
+      const warnings: string[] = [];
+      if (listingsRes.ok) {
+        for (const w of listingsRes.warnings) warnings.push(w);
+      } else if (listingsRes.code === "action_not_allowed") {
+        // The deployed backend predates the listings action: it only
+        // knows the old offers call, which eBay rejects. Plain-words
+        // explanation, and no suggestion the key is at fault — the
+        // saved key stays exactly as it is.
+        warnings.push(
+          "Live listings couldn't be checked: the V27 eBay backend needs redeploying with the updated zip before it can check live listings (the copy running now doesn't know how to list them). Orders were still checked below. Your saved API key is fine as it is — you don't need to re-enter it.",
+        );
+      } else {
+        warnings.push(
+          `Live listings couldn't be checked: ${listingsRes.error} Orders were still checked below.`,
+        );
+      }
+      if (!ordersRes.ok) {
+        warnings.push(
+          `Orders couldn't be checked: ${ordersRes.error} Live listings were still checked below.`,
+        );
+      }
+      const warning = warnings.length > 0 ? warnings.join(" ") : null;
+      const offers = listingsRes.ok ? listingsRes.offers : [];
+      const orderLines = ordersRes.ok ? ordersRes.lines : [];
 
       const db = ctx.db<typeof schema>();
       const allItems = await db
@@ -5514,7 +5589,7 @@ Return one result per item, keyed by its FLIP reference exactly as listed.`;
       const claimed = new Set<number>();
       const inserts: (typeof schema.ebayProposals.$inferInsert)[] = [];
       let alreadyRecorded = 0;
-      let unmatchedOffers = 0;
+      let unmatchedListings = 0;
       let unmatchedOrders = 0;
 
       const propose = (
@@ -5533,10 +5608,14 @@ Return one result per item, keyed by its FLIP reference exactly as listed.`;
         return true;
       };
 
-      // Offers inform the Uploaded/live state. Only PUBLISHED offers
-      // say anything: an unpublished offer is a draft, and drafts are
-      // deliberately outside this read-only sync.
-      for (const offer of offersRes.offers) {
+      // Live listings inform the Uploaded/live state. Only PUBLISHED
+      // listings say anything: an unpublished offer is a draft, and
+      // drafts are deliberately outside this read-only sync (the
+      // backend already counts them as excluded rather than returning
+      // them). "Ended" is only ever read off an explicit non-ACTIVE
+      // listing status — a listing missing from this response proves
+      // nothing, because the read can be partial.
+      for (const offer of offers) {
         if (offer.status !== "PUBLISHED") continue;
         const ended =
           offer.listingStatus != null && offer.listingStatus !== "ACTIVE";
@@ -5553,8 +5632,28 @@ Return one result per item, keyed by its FLIP reference exactly as listed.`;
           item = items.find((i) => i.ref != null && i.ref === offer.sku);
           if (item) basis = "sku";
         }
+        if (!item && offer.title) {
+          // Title AND price, exactly as for orders: the normalised
+          // title must be one of the item's own titles and the price
+          // must agree to the penny, and exactly one item may fit —
+          // otherwise it's a guess and the listing is left alone.
+          const key = normaliseEbayTitle(offer.title);
+          const titled = items.filter((i) => itemEbayTitleKeys(i).has(key));
+          const priced = titled.filter((i) => {
+            const p = effectivePrice(i);
+            return (
+              p != null &&
+              offer.price != null &&
+              Math.abs(p - offer.price) < 0.005
+            );
+          });
+          if (priced.length === 1) {
+            item = priced[0];
+            basis = "title_price";
+          }
+        }
         if (!item || !basis) {
-          unmatchedOffers += 1;
+          unmatchedListings += 1;
           continue;
         }
         if (claimed.has(item.id)) continue;
@@ -5600,7 +5699,7 @@ Return one result per item, keyed by its FLIP reference exactly as listed.`;
             itemRef: item.ref,
             ebayListingId: listingId,
             ebayOrderId: null,
-            ebayTitle: item.ebayTitle,
+            ebayTitle: offer.title ?? item.ebayTitle,
             ebayPrice: offer.price,
             ebaySku: offer.sku,
             matchBasis: basis,
@@ -5618,7 +5717,7 @@ Return one result per item, keyed by its FLIP reference exactly as listed.`;
             itemRef: item.ref,
             ebayListingId: listingId,
             ebayOrderId: null,
-            ebayTitle: item.ebayTitle,
+            ebayTitle: offer.title ?? item.ebayTitle,
             ebayPrice: offer.price,
             ebaySku: offer.sku,
             matchBasis: basis,
@@ -5629,7 +5728,7 @@ Return one result per item, keyed by its FLIP reference exactly as listed.`;
       }
 
       // Orders inform the Sold state.
-      for (const line of ordersRes.lines) {
+      for (const line of orderLines) {
         let item: ItemRow | undefined;
         let basis: EbayMatchBasis | null = null;
         const lineListingId = line.listingId ?? line.legacyItemId;
@@ -5719,7 +5818,14 @@ Return one result per item, keyed by its FLIP reference exactly as listed.`;
       for (const values of inserts) {
         await db.insert(schema.ebayProposals).values(values);
       }
-      const summary = `${offersRes.offers.length} eBay offers and ${ordersRes.lines.length} order lines checked — ${inserts.length} new change${inserts.length === 1 ? "" : "s"} waiting for approval, ${alreadyRecorded} already recorded in the app, ${unmatchedOffers + unmatchedOrders} on eBay with no confident match here.`;
+      const checkedParts: string[] = [];
+      if (listingsRes.ok) {
+        checkedParts.push(`${offers.length} live eBay listings`);
+      }
+      if (ordersRes.ok) {
+        checkedParts.push(`${orderLines.length} order lines`);
+      }
+      const summary = `Checked ${checkedParts.join(" and ")} — ${inserts.length} new change${inserts.length === 1 ? "" : "s"} waiting for approval, ${alreadyRecorded} already recorded in the app, ${unmatchedListings + unmatchedOrders} on eBay with no confident match here.${warning ? ` Warning: ${warning}` : ""}`;
       await setAppSetting(
         ctx,
         EBAY_LAST_SYNC_KEY,
@@ -5729,11 +5835,12 @@ Return one result per item, keyed by its FLIP reference exactly as listed.`;
       return {
         ok: true,
         error: null,
-        offersSeen: offersRes.offers.length,
-        ordersSeen: ordersRes.lines.length,
+        warning,
+        listingsSeen: offers.length,
+        ordersSeen: orderLines.length,
         newProposals: inserts.length,
         alreadyRecorded,
-        unmatchedOffers,
+        unmatchedListings,
         unmatchedOrders,
       };
     },

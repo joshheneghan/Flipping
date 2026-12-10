@@ -4050,9 +4050,11 @@ function PhotoCheckPanel({
 // eBay sync — read-only, through Josh's V27 eBay backend. The settings
 // (backend URL + API key) are entered here and stored server-side; the
 // key is never shown back, only whether one is saved. "Check eBay" pulls
-// the Vault 27 offers and orders and proposes changes — live listings
-// for Uploaded, orders for Sold — and nothing on an item changes until
-// Josh approves a proposal. Nothing is ever sent to eBay.
+// the Vault 27 live listings and orders and proposes changes — live
+// listings for Uploaded, orders for Sold — and nothing on an item
+// changes until Josh approves a proposal. If one half of the check
+// can't be read, the other half still runs and the problem is shown as
+// a warning, not a failure. Nothing is ever sent to eBay.
 // ---------------------------------------------------------------------------
 
 type EbayProposal = ApiResponse<
@@ -4093,6 +4095,7 @@ function EbaySyncPanel({ onClose }: { onClose: () => void }) {
   const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
   const [decideError, setDecideError] = useState<string | null>(null);
 
   const savedUrl = settings.data?.backendUrl ?? "";
@@ -4162,18 +4165,22 @@ function EbaySyncPanel({ onClose }: { onClose: () => void }) {
       if (res.ok) {
         setSyncMsg({
           ok: true,
-          text: `Checked ${res.offersSeen} eBay offers and ${res.ordersSeen} order lines: ${res.newProposals} new change${res.newProposals === 1 ? "" : "s"} to approve below, ${res.alreadyRecorded} already recorded, ${res.unmatchedOffers + res.unmatchedOrders} on eBay with no confident match in the app (left alone).`,
+          text: `Checked ${res.listingsSeen} live eBay listings and ${res.ordersSeen} order lines: ${res.newProposals} new change${res.newProposals === 1 ? "" : "s"} to approve below, ${res.alreadyRecorded} already recorded, ${res.unmatchedListings + res.unmatchedOrders} on eBay with no confident match in the app (left alone).`,
         });
+        setSyncWarning(res.warning);
       } else {
         setSyncMsg({ ok: false, text: res.error ?? "The eBay check failed." });
+        setSyncWarning(null);
       }
       invalidateAll();
     },
-    onError: () =>
+    onError: () => {
       setSyncMsg({
         ok: false,
         text: "The eBay check failed — try again in a moment.",
-      }),
+      });
+      setSyncWarning(null);
+    },
   });
 
   const applyProposal = useMutation({
@@ -4347,6 +4354,11 @@ function EbaySyncPanel({ onClose }: { onClose: () => void }) {
             className={`mt-2 text-sm ${syncMsg.ok ? "text-[var(--text)]" : "text-[var(--bad)]"}`}
           >
             {syncMsg.text}
+          </p>
+        )}
+        {syncWarning && (
+          <p className="mt-2 text-sm font-medium text-[var(--warn)]">
+            {syncWarning}
           </p>
         )}
         {decideError && (

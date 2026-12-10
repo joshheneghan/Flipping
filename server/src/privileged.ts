@@ -103,12 +103,16 @@ export const Privileged = definePrivilegedContracts({
   // backend URL and API key from the app's server-side settings; the key
   // goes out only as the bearer header on this one HTTPS request and is
   // never logged or returned. Only the backend's allowlisted read
-  // actions (health / offers / orders) are reachable through it.
+  // actions (health / listings / offers / orders) are reachable through
+  // it. "listings" is the live-listings read the backend builds by
+  // enumerating inventory SKUs and reading offers per SKU, merged with
+  // the Trading API's active listings; "offers" is kept only as the
+  // backend's legacy alias for the same action.
   callEbayBackend: {
     request: z.object({
       baseUrl: z.string().min(1).max(500),
       apiKey: z.string().min(1).max(500),
-      action: z.enum(["health", "offers", "orders"]),
+      action: z.enum(["health", "listings", "offers", "orders"]),
       limit: z.number().int().min(1).max(50),
       offset: z.number().int().min(0).max(10000),
     }),
